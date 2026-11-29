@@ -666,6 +666,7 @@ mod claim_border_tests {
                 chunk_z: -1,
                 relation: ClaimRelation::Admin,
                 display_name: "Spawn Plaza (Admin Claim)".to_string(),
+                can_modify: false,
             }],
             64.0,
         );

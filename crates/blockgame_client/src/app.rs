@@ -84,43 +84,82 @@ fn open_external_url(url: &str) -> bool {
     }
 }
 
-/// Copies plain text to the OS clipboard using native platform tools.
+/// Cross-platform OS clipboard backed by `arboard` with graceful no-op fallback
+/// if clipboard access is unavailable (e.g. headless environments).
+struct SystemClipboard;
+
+impl blockgame_core::ClipboardProvider for SystemClipboard {
+    fn get_text(&mut self) -> Option<String> {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok())
+    }
+
+    fn set_text(&mut self, text: &str) -> bool {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.set_text(text.to_string()).ok())
+            .is_some()
+    }
+}
+
+/// Copies plain text to the OS clipboard using `arboard`.
 fn copy_text_to_clipboard(text: &str) -> bool {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use blockgame_core::ClipboardProvider;
+    SystemClipboard.set_text(text)
+}
 
-    let try_pipe = |program: &str, args: &[&str]| -> bool {
-        let Ok(mut child) = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return false;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            if stdin.write_all(text.as_bytes()).is_err() {
-                return false;
-            }
-        }
-        child.wait().map(|s| s.success()).unwrap_or(false)
-    };
+fn winit_key_to_text_input_key(key: KeyCode) -> blockgame_core::TextInputKey {
+    use blockgame_core::TextInputKey;
+    match key {
+        KeyCode::ArrowLeft => TextInputKey::Left,
+        KeyCode::ArrowRight => TextInputKey::Right,
+        KeyCode::Home => TextInputKey::Home,
+        KeyCode::End => TextInputKey::End,
+        KeyCode::Backspace => TextInputKey::Backspace,
+        KeyCode::Delete => TextInputKey::Delete,
+        KeyCode::KeyA => TextInputKey::KeyA,
+        KeyCode::KeyC => TextInputKey::KeyC,
+        KeyCode::KeyX => TextInputKey::KeyX,
+        KeyCode::KeyV => TextInputKey::KeyV,
+        _ => TextInputKey::Other,
+    }
+}
 
-    #[cfg(target_os = "windows")]
-    {
-        try_pipe("clip", &[])
+fn winit_modifiers_to_text_input(
+    mods: winit::keyboard::ModifiersState,
+) -> blockgame_core::TextInputModifiers {
+    blockgame_core::TextInputModifiers {
+        ctrl: mods.control_key(),
+        shift: mods.shift_key(),
+        super_key: mods.super_key(),
     }
-    #[cfg(target_os = "macos")]
-    {
-        try_pipe("pbcopy", &[])
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        try_pipe("wl-copy", &[])
-            || try_pipe("xclip", &["-selection", "clipboard"])
-            || try_pipe("xsel", &["--clipboard", "--input"])
-    }
+}
+
+fn new_world_name_input(initial: &str) -> blockgame_core::TextInputState {
+    blockgame_core::TextInputState::new(32).with_text(initial)
+}
+
+fn new_seed_input(initial: &str) -> blockgame_core::TextInputState {
+    blockgame_core::TextInputState::new(32).with_text(initial)
+}
+
+fn new_username_input(initial: &str) -> blockgame_core::TextInputState {
+    blockgame_core::TextInputState::new(16)
+        .with_filter(blockgame_core::TextInputFilter::Username)
+        .with_text(initial)
+}
+
+fn new_password_input() -> blockgame_core::TextInputState {
+    blockgame_core::TextInputState::new(32).password()
+}
+
+fn new_address_input(initial: &str) -> blockgame_core::TextInputState {
+    blockgame_core::TextInputState::new(48).with_text(initial)
+}
+
+fn new_preset_name_input() -> blockgame_core::TextInputState {
+    blockgame_core::TextInputState::new(24)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,8 +169,8 @@ pub enum AppScreen {
         selected_index: Option<usize>,
     },
     CreateWorld {
-        name_input: String,
-        seed_input: String,
+        name_input: blockgame_core::TextInputState,
+        seed_input: blockgame_core::TextInputState,
         focused_field: usize,
         game_mode: blockgame_core::GameMode,
     },
@@ -139,9 +178,9 @@ pub enum AppScreen {
         return_to_pause: bool,
     },
     MultiplayerLobby {
-        username_input: String,
-        password_input: String,
-        address_input: String,
+        username_input: blockgame_core::TextInputState,
+        password_input: blockgame_core::TextInputState,
+        address_input: blockgame_core::TextInputState,
         focused_field: usize,
         status_message: Option<(String, bool)>,
     },
@@ -150,7 +189,7 @@ pub enum AppScreen {
         draft: blockgame_core::CharacterAppearance,
         initial_snapshot: blockgame_core::CharacterAppearance,
         selected_preset_name: Option<String>,
-        preset_name_input: String,
+        preset_name_input: blockgame_core::TextInputState,
         preset_input_focused: bool,
         preview_yaw: f32,
         face_zoom: bool,
@@ -276,7 +315,7 @@ pub struct AppState {
     pub active_battery_pos: Option<IVec3>,
     pub active_electric_furnace_pos: Option<IVec3>,
     pub active_storage_terminal_pos: Option<IVec3>,
-    pub storage_search_text: String,
+    pub storage_search_text: blockgame_core::TextInputState,
     pub storage_search_focused: bool,
     pub storage_sort_mode: blockgame_core::storage::StorageSortMode,
     pub storage_page: usize,
@@ -285,7 +324,8 @@ pub struct AppState {
     pub active_backpack_id: Option<u16>,
     pub backpack_page: usize,
     pub shift_down: bool,
-    pub jei_search_text: String,
+    pub modifiers: winit::keyboard::ModifiersState,
+    pub jei_search_text: blockgame_core::TextInputState,
     pub jei_search_focused: bool,
     pub jei_page: usize,
     pub jei_recipe_modal: Option<JeiRecipeModalState>,
@@ -316,7 +356,8 @@ pub struct AppState {
     pub creator_randomize_counter: u64,
     pub third_person: bool,
     pub chat_open: bool,
-    pub chat_input: String,
+    pub chat_input: blockgame_core::TextInputState,
+    pub chat_sent_history: blockgame_core::ChatHistory,
     pub chat_scroll: usize,
     pub chat_hitboxes: Vec<ChatActionHitbox>,
     pub pending_chat_link: Option<ChatLinkModalState>,
@@ -325,7 +366,7 @@ pub struct AppState {
     pub admin_panel_open: bool,
     pub admin_panel_snapshot: Option<blockgame_core::admin_panel::AdminPanelSnapshot>,
     pub admin_panel_tab: blockgame_core::admin_panel::AdminTab,
-    pub admin_panel_input: String,
+    pub admin_panel_input: blockgame_core::TextInputState,
     pub admin_panel_selected_player: Option<String>,
     pub admin_panel_selected_group: Option<String>,
     pub admin_panel_selected_perm_player: Option<String>,
@@ -758,7 +799,7 @@ impl AppState {
             draft: self.character_profile.active_appearance,
             initial_snapshot: self.character_profile.active_appearance,
             selected_preset_name: self.character_profile.selected_preset_name.clone(),
-            preset_name_input: String::new(),
+            preset_name_input: new_preset_name_input(),
             preset_input_focused: false,
             preview_yaw: std::f32::consts::FRAC_PI_2,
             face_zoom: false,
@@ -984,6 +1025,7 @@ impl AppState {
         }
         self.chat_open = false;
         self.chat_input.clear();
+        self.chat_sent_history.clear_all();
         self.chat_scroll = 0;
         self.chat_hitboxes.clear();
         self.tab_held = false;
@@ -1228,6 +1270,7 @@ impl AppState {
         seed_input: &str,
         game_mode: blockgame_core::GameMode,
     ) {
+        self.chat_sent_history.clear_all();
         let display_name = if name_input.trim().is_empty() {
             "New World".to_string()
         } else {
@@ -1323,6 +1366,7 @@ impl AppState {
     }
 
     pub fn load_and_start_world(&mut self, folder_name: &str) {
+        self.chat_sent_history.clear_all();
         let save_data = match load_world_from_dir(&self.saves_root, folder_name) {
             Ok(data) => data,
             Err(e) => {
@@ -1762,7 +1806,7 @@ impl ApplicationHandler for BlockGameApp {
             active_battery_pos: None,
             active_electric_furnace_pos: None,
             active_storage_terminal_pos: None,
-            storage_search_text: String::new(),
+            storage_search_text: blockgame_core::TextInputState::new(64),
             storage_search_focused: false,
             storage_sort_mode: blockgame_core::storage::StorageSortMode::CountDesc,
             storage_page: 0,
@@ -1771,7 +1815,8 @@ impl ApplicationHandler for BlockGameApp {
             active_backpack_id: None,
             backpack_page: 0,
             shift_down: false,
-            jei_search_text: String::new(),
+            modifiers: winit::keyboard::ModifiersState::empty(),
+            jei_search_text: blockgame_core::TextInputState::new(64),
             jei_search_focused: false,
             jei_page: 0,
             jei_recipe_modal: None,
@@ -1817,7 +1862,8 @@ impl ApplicationHandler for BlockGameApp {
             creator_randomize_counter: 1,
             third_person: false,
             chat_open: false,
-            chat_input: String::new(),
+            chat_input: blockgame_core::TextInputState::new(120),
+            chat_sent_history: blockgame_core::ChatHistory::new(100),
             chat_scroll: 0,
             chat_hitboxes: Vec::new(),
             pending_chat_link: None,
@@ -1826,7 +1872,7 @@ impl ApplicationHandler for BlockGameApp {
             admin_panel_open: false,
             admin_panel_snapshot: None,
             admin_panel_tab: blockgame_core::admin_panel::AdminTab::Players,
-            admin_panel_input: String::new(),
+            admin_panel_input: blockgame_core::TextInputState::new(120),
             admin_panel_selected_player: None,
             admin_panel_selected_group: None,
             admin_panel_selected_perm_player: None,
@@ -1961,6 +2007,9 @@ impl ApplicationHandler for BlockGameApp {
                         state.window.set_cursor_visible(true);
                     }
                 }
+                WindowEvent::ModifiersChanged(new_mods) => {
+                    state.modifiers = new_mods.state();
+                }
                 _ => {}
             }
         }
@@ -2063,7 +2112,7 @@ impl BlockGameApp {
                 }
                 if state.chat_open {
                     if scroll > 0.0 {
-                        state.chat_scroll = (state.chat_scroll + 1).min(100);
+                        state.chat_scroll = (state.chat_scroll + 1).min(500);
                     } else if scroll < 0.0 {
                         state.chat_scroll = state.chat_scroll.saturating_sub(1);
                     }
@@ -2172,8 +2221,8 @@ impl BlockGameApp {
                                 ) {
                                     // New Expedition
                                     state.screen = AppScreen::CreateWorld {
-                                        name_input: "New World".to_string(),
-                                        seed_input: String::new(),
+                                        name_input: new_world_name_input("New World"),
+                                        seed_input: new_seed_input(""),
                                         focused_field: 0,
                                         game_mode: blockgame_core::GameMode::Survival,
                                     };
@@ -2186,9 +2235,9 @@ impl BlockGameApp {
                                 ) {
                                     // Multiplayer Lobby
                                     state.screen = AppScreen::MultiplayerLobby {
-                                        username_input: state.local_username.clone(),
-                                        password_input: String::new(),
-                                        address_input: "127.0.0.1:25565".to_string(),
+                                        username_input: new_username_input(&state.local_username),
+                                        password_input: new_password_input(),
+                                        address_input: new_address_input("127.0.0.1:25565"),
                                         focused_field: 0,
                                         status_message: None,
                                     };
@@ -2256,8 +2305,8 @@ impl BlockGameApp {
                                         state.load_and_start_world(&folder);
                                     } else {
                                         state.screen = AppScreen::CreateWorld {
-                                            name_input: "New World".to_string(),
-                                            seed_input: String::new(),
+                                            name_input: new_world_name_input("New World"),
+                                            seed_input: new_seed_input(""),
                                             focused_field: 0,
                                             game_mode: blockgame_core::GameMode::Survival,
                                         };
@@ -2349,8 +2398,8 @@ impl BlockGameApp {
                                 ) {
                                     // Create New World
                                     state.screen = AppScreen::CreateWorld {
-                                        name_input: "New World".to_string(),
-                                        seed_input: String::new(),
+                                        name_input: new_world_name_input("New World"),
+                                        seed_input: new_seed_input(""),
                                         focused_field: 0,
                                         game_mode: blockgame_core::GameMode::Survival,
                                     };
@@ -2441,7 +2490,7 @@ impl BlockGameApp {
                                         focused_field,
                                         game_mode: next_mode,
                                     };
-                                } else if !name_input.trim().is_empty()
+                                } else if !name_input.text().trim().is_empty()
                                     && UiBuilder::is_rect_hovered(
                                         cpos,
                                         create_r[0],
@@ -2450,7 +2499,7 @@ impl BlockGameApp {
                                         create_r[3],
                                     )
                                 {
-                                    state.create_and_start_world(&name_input, &seed_input, game_mode);
+                                    state.create_and_start_world(name_input.text(), seed_input.text(), game_mode);
                                 } else if UiBuilder::is_rect_hovered(
                                     cpos,
                                     cancel_r[0],
@@ -2855,9 +2904,9 @@ impl BlockGameApp {
                                     cpos, join_r[0], join_r[1], join_r[2], join_r[3],
                                 ) {
                                     if let Err(err) = state.join_multiplayer_server(
-                                        &username_input,
-                                        &password_input,
-                                        &address_input,
+                                        username_input.text(),
+                                        password_input.text(),
+                                        address_input.text(),
                                         active_appearance,
                                     ) {
                                         state.screen = AppScreen::MultiplayerLobby {
@@ -2872,9 +2921,9 @@ impl BlockGameApp {
                                     cpos, host_r[0], host_r[1], host_r[2], host_r[3],
                                 ) {
                                     if let Err(err) = state.host_and_play_multiplayer(
-                                        &username_input,
-                                        &password_input,
-                                        &address_input,
+                                        username_input.text(),
+                                        password_input.text(),
+                                        address_input.text(),
                                         active_appearance,
                                     ) {
                                         state.screen = AppScreen::MultiplayerLobby {
@@ -2926,18 +2975,18 @@ impl BlockGameApp {
                                                 state.selected_directory_idx == Some(idx);
                                             state.selected_directory_idx = Some(idx);
                                             if already_selected
-                                                && username_input.trim().len() >= 3
+                                                && username_input.text().trim().len() >= 3
                                             {
                                                 if let Err(err) = state.join_multiplayer_server(
-                                                    &username_input,
-                                                    &password_input,
+                                                    username_input.text(),
+                                                    password_input.text(),
                                                     &new_addr,
                                                     active_appearance,
                                                 ) {
                                                     state.screen = AppScreen::MultiplayerLobby {
                                                         username_input,
                                                         password_input,
-                                                        address_input: new_addr,
+                                                        address_input: new_address_input(&new_addr),
                                                         focused_field,
                                                         status_message: Some((err, true)),
                                                     };
@@ -2946,7 +2995,7 @@ impl BlockGameApp {
                                                 state.screen = AppScreen::MultiplayerLobby {
                                                     username_input,
                                                     password_input,
-                                                    address_input: new_addr,
+                                                    address_input: new_address_input(&new_addr),
                                                     focused_field,
                                                     status_message: None,
                                                 };
@@ -3054,7 +3103,7 @@ impl BlockGameApp {
                                         } else if hit(layout.btn_save_preset) {
                                             let saved = state
                                                 .character_profile
-                                                .save_custom_preset(&preset_name_input, draft);
+                                                .save_custom_preset(preset_name_input.text(), draft);
                                             state
                                                 .character_profile
                                                 .save(std::path::Path::new("characters.yaml"));
@@ -3199,9 +3248,9 @@ impl BlockGameApp {
                                 if exit_to_menu {
                                     state.screen = if return_to_multiplayer {
                                         AppScreen::MultiplayerLobby {
-                                            username_input: state.local_username.clone(),
-                                            password_input: String::new(),
-                                            address_input: "127.0.0.1:25565".to_string(),
+                                            username_input: new_username_input(&state.local_username),
+                                            password_input: new_password_input(),
+                                            address_input: new_address_input("127.0.0.1:25565"),
                                             focused_field: 0,
                                             status_message: None,
                                         }
@@ -3737,7 +3786,7 @@ impl BlockGameApp {
                                     send_admin(state, act);
                                 }
                                 AdminUiClickAction::SubmitInput(kind) => {
-                                    let input = state.admin_panel_input.trim().to_string();
+                                    let input = state.admin_panel_input.text().trim().to_string();
                                     let target_player = state
                                         .admin_panel_selected_player
                                         .clone()
@@ -5563,37 +5612,26 @@ impl BlockGameApp {
                                     selected_index: sel,
                                 };
                             } else if is_enter_key(key) {
-                                if !name_input.trim().is_empty() {
-                                    state.create_and_start_world(&name_input, &seed_input, game_mode);
+                                if !name_input.text().trim().is_empty() {
+                                    state.create_and_start_world(name_input.text(), seed_input.text(), game_mode);
                                 }
-                            } else if key == KeyCode::Backspace {
-                                if focused_field == 0 {
-                                    name_input.pop();
+                            } else {
+                                let mods = winit_modifiers_to_text_input(state.modifiers);
+                                let tk = winit_key_to_text_input_key(key);
+                                let mut cb = SystemClipboard;
+                                let ev = if focused_field == 0 {
+                                    name_input.handle_key(tk, text.as_deref(), mods, &mut cb)
                                 } else {
-                                    seed_input.pop();
-                                }
-                                state.screen = AppScreen::CreateWorld {
-                                    name_input,
-                                    seed_input,
-                                    focused_field,
-                                    game_mode,
+                                    seed_input.handle_key(tk, text.as_deref(), mods, &mut cb)
                                 };
-                            } else if let Some(t) = text {
-                                for ch in t.chars() {
-                                    if !ch.is_control() {
-                                        if focused_field == 0 && name_input.len() < 32 {
-                                            name_input.push(ch);
-                                        } else if focused_field == 1 && seed_input.len() < 32 {
-                                            seed_input.push(ch);
-                                        }
-                                    }
+                                if ev.handled {
+                                    state.screen = AppScreen::CreateWorld {
+                                        name_input,
+                                        seed_input,
+                                        focused_field,
+                                        game_mode,
+                                    };
                                 }
-                                state.screen = AppScreen::CreateWorld {
-                                    name_input,
-                                    seed_input,
-                                    focused_field,
-                                    game_mode,
-                                };
                             }
                         }
                         AppScreen::Paused { .. } => {
@@ -5660,9 +5698,9 @@ impl BlockGameApp {
                                 state.screen = AppScreen::Title;
                             } else if is_enter_key(key) {
                                 if let Err(err) = state.join_multiplayer_server(
-                                    &username_input,
-                                    &password_input,
-                                    &address_input,
+                                    username_input.text(),
+                                    password_input.text(),
+                                    address_input.text(),
                                     active_appearance,
                                 ) {
                                     state.screen = AppScreen::MultiplayerLobby {
@@ -5673,58 +5711,30 @@ impl BlockGameApp {
                                         status_message: Some((err, true)),
                                     };
                                 }
-                            } else if key == KeyCode::Backspace {
-                                match focused_field {
+                            } else {
+                                let mods = winit_modifiers_to_text_input(state.modifiers);
+                                let tk = winit_key_to_text_input_key(key);
+                                let mut cb = SystemClipboard;
+                                let ev = match focused_field {
                                     0 => {
-                                        username_input.pop();
-                                        state.local_username = username_input.clone();
-                                    }
-                                    1 => {
-                                        password_input.pop();
-                                    }
-                                    _ => {
-                                        address_input.pop();
-                                    }
-                                }
-                                state.screen = AppScreen::MultiplayerLobby {
-                                    username_input,
-                                    password_input,
-                                    address_input,
-                                    focused_field,
-                                    status_message: None,
-                                };
-                            } else if let Some(t) = text {
-                                for ch in t.chars() {
-                                    if !ch.is_control() {
-                                        match focused_field {
-                                            0 => {
-                                                if (ch.is_ascii_alphanumeric() || ch == '_')
-                                                    && username_input.len() < 16
-                                                {
-                                                    username_input.push(ch);
-                                                    state.local_username = username_input.clone();
-                                                }
-                                            }
-                                            1 => {
-                                                if password_input.len() < 32 {
-                                                    password_input.push(ch);
-                                                }
-                                            }
-                                            _ => {
-                                                if address_input.len() < 48 {
-                                                    address_input.push(ch);
-                                                }
-                                            }
+                                        let ev = username_input.handle_key(tk, text.as_deref(), mods, &mut cb);
+                                        if ev.changed {
+                                            state.local_username = username_input.text().to_string();
                                         }
+                                        ev
                                     }
-                                }
-                                state.screen = AppScreen::MultiplayerLobby {
-                                    username_input,
-                                    password_input,
-                                    address_input,
-                                    focused_field,
-                                    status_message: None,
+                                    1 => password_input.handle_key(tk, text.as_deref(), mods, &mut cb),
+                                    _ => address_input.handle_key(tk, text.as_deref(), mods, &mut cb),
                                 };
+                                if ev.handled {
+                                    state.screen = AppScreen::MultiplayerLobby {
+                                        username_input,
+                                        password_input,
+                                        address_input,
+                                        focused_field,
+                                        status_message: if ev.changed { None } else { status_message },
+                                    };
+                                }
                             }
                         }
                         AppScreen::CharacterCreator {
@@ -5749,9 +5759,9 @@ impl BlockGameApp {
                                     .save(std::path::Path::new("characters.yaml"));
                                 state.screen = if return_to_multiplayer {
                                     AppScreen::MultiplayerLobby {
-                                        username_input: state.local_username.clone(),
-                                        password_input: String::new(),
-                                        address_input: "127.0.0.1:25565".to_string(),
+                                        username_input: new_username_input(&state.local_username),
+                                        password_input: new_password_input(),
+                                        address_input: new_address_input("127.0.0.1:25565"),
                                         focused_field: 0,
                                         status_message: None,
                                     }
@@ -5762,21 +5772,18 @@ impl BlockGameApp {
                                 if is_enter_key(key) {
                                     let saved = state
                                         .character_profile
-                                        .save_custom_preset(&preset_name_input, draft);
+                                        .save_custom_preset(preset_name_input.text(), draft);
                                     state
                                         .character_profile
                                         .save(std::path::Path::new("characters.yaml"));
                                     selected_preset_name = Some(saved.clone());
                                     preset_name_input.clear();
                                     status_message = Some(format!("Saved preset '{}'.", saved));
-                                } else if key == KeyCode::Backspace {
-                                    preset_name_input.pop();
-                                } else if let Some(t) = text {
-                                    for ch in t.chars() {
-                                        if !ch.is_control() && preset_name_input.len() < 24 {
-                                            preset_name_input.push(ch);
-                                        }
-                                    }
+                                } else {
+                                    let mods = winit_modifiers_to_text_input(state.modifiers);
+                                    let tk = winit_key_to_text_input_key(key);
+                                    let mut cb = SystemClipboard;
+                                    preset_name_input.handle_key(tk, text.as_deref(), mods, &mut cb);
                                 }
                                 state.screen = AppScreen::CharacterCreator {
                                     tab,
@@ -5828,14 +5835,11 @@ impl BlockGameApp {
                                     .set_cursor_grab(winit::window::CursorGrabMode::Confined);
                                 state.window.set_cursor_visible(false);
                             }
-                        } else if key == KeyCode::Backspace {
-                            state.admin_panel_input.pop();
-                        } else if let Some(t) = text {
-                            for ch in t.chars() {
-                                if !ch.is_control() && state.admin_panel_input.len() < 120 {
-                                    state.admin_panel_input.push(ch);
-                                }
-                            }
+                        } else {
+                            let mods = winit_modifiers_to_text_input(state.modifiers);
+                            let tk = winit_key_to_text_input_key(key);
+                            let mut cb = SystemClipboard;
+                            state.admin_panel_input.handle_key(tk, text.as_deref(), mods, &mut cb);
                         }
                     }
                     return;
@@ -5863,6 +5867,7 @@ impl BlockGameApp {
                         if key == KeyCode::Escape {
                             state.chat_open = false;
                             state.chat_input.clear();
+                            state.chat_sent_history.reset_navigation();
                             state.chat_scroll = 0;
                             if !state.inventory_open && !state.skills_open && !state.player_stats.is_dead {
                                 state.mouse_captured = true;
@@ -5871,9 +5876,20 @@ impl BlockGameApp {
                                     .set_cursor_grab(winit::window::CursorGrabMode::Confined);
                                 state.window.set_cursor_visible(false);
                             }
+                        } else if key == KeyCode::ArrowUp {
+                            if let Some(recalled) =
+                                state.chat_sent_history.navigate_up(state.chat_input.text())
+                            {
+                                state.chat_input.set_text(recalled);
+                            }
+                        } else if key == KeyCode::ArrowDown {
+                            if let Some(next) = state.chat_sent_history.navigate_down() {
+                                state.chat_input.set_text(next);
+                            }
                         } else if is_enter_key(key) {
-                            let msg = state.chat_input.trim().to_string();
+                            let msg = state.chat_input.text().trim().to_string();
                             if !msg.is_empty() {
+                                state.chat_sent_history.record(&msg);
                                 if let Some(client) = &mut state.mp_client {
                                     client.send(&blockgame_core::net::ClientPacket::Chat {
                                         message: msg,
@@ -5963,6 +5979,7 @@ impl BlockGameApp {
                             }
                             state.chat_open = false;
                             state.chat_input.clear();
+                            state.chat_sent_history.reset_navigation();
                             state.chat_scroll = 0;
                             if !state.inventory_open && !state.skills_open && !state.player_stats.is_dead {
                                 state.mouse_captured = true;
@@ -5971,13 +5988,13 @@ impl BlockGameApp {
                                     .set_cursor_grab(winit::window::CursorGrabMode::Confined);
                                 state.window.set_cursor_visible(false);
                             }
-                        } else if key == KeyCode::Backspace {
-                            state.chat_input.pop();
-                        } else if let Some(t) = text {
-                            for ch in t.chars() {
-                                if !ch.is_control() && state.chat_input.len() < 120 {
-                                    state.chat_input.push(ch);
-                                }
+                        } else {
+                            let mods = winit_modifiers_to_text_input(state.modifiers);
+                            let tk = winit_key_to_text_input_key(key);
+                            let mut cb = SystemClipboard;
+                            let ev = state.chat_input.handle_key(tk, text.as_deref(), mods, &mut cb);
+                            if ev.changed {
+                                state.chat_sent_history.on_input_edited();
                             }
                         }
                     }
@@ -5989,15 +6006,15 @@ impl BlockGameApp {
                     if pressed {
                         if key == KeyCode::Escape || is_enter_key(key) {
                             state.storage_search_focused = false;
-                        } else if key == KeyCode::Backspace {
-                            state.storage_search_text.pop();
-                            state.storage_page = 0;
-                        } else if let Some(t) = text {
-                            for ch in t.chars() {
-                                if !ch.is_control() {
-                                    state.storage_search_text.push(ch);
-                                    state.storage_page = 0;
-                                }
+                        } else {
+                            let mods = winit_modifiers_to_text_input(state.modifiers);
+                            let tk = winit_key_to_text_input_key(key);
+                            let mut cb = SystemClipboard;
+                            let ev = state
+                                .storage_search_text
+                                .handle_key(tk, text.as_deref(), mods, &mut cb);
+                            if ev.changed {
+                                state.storage_page = 0;
                             }
                         }
                     }
@@ -6009,15 +6026,15 @@ impl BlockGameApp {
                     if pressed {
                         if key == KeyCode::Escape || is_enter_key(key) {
                             state.jei_search_focused = false;
-                        } else if key == KeyCode::Backspace {
-                            state.jei_search_text.pop();
-                            state.jei_page = 0;
-                        } else if let Some(t) = text {
-                            for ch in t.chars() {
-                                if !ch.is_control() {
-                                    state.jei_search_text.push(ch);
-                                    state.jei_page = 0;
-                                }
+                        } else {
+                            let mods = winit_modifiers_to_text_input(state.modifiers);
+                            let tk = winit_key_to_text_input_key(key);
+                            let mut cb = SystemClipboard;
+                            let ev = state
+                                .jei_search_text
+                                .handle_key(tk, text.as_deref(), mods, &mut cb);
+                            if ev.changed {
+                                state.jei_page = 0;
                             }
                         }
                     }
@@ -6234,8 +6251,9 @@ impl BlockGameApp {
                     state.sprinting = false;
                     state.chat_open = true;
                     state.chat_scroll = 0;
+                    state.chat_sent_history.reset_navigation();
                     if key == KeyCode::Slash {
-                        state.chat_input = "/".to_string();
+                        state.chat_input.set_text("/");
                     } else {
                         state.chat_input.clear();
                     }
@@ -7087,9 +7105,9 @@ impl BlockGameApp {
                             .set_cursor_grab(winit::window::CursorGrabMode::None);
                         state.window.set_cursor_visible(true);
                         state.screen = AppScreen::MultiplayerLobby {
-                            username_input: state.local_username.clone(),
-                            password_input: String::new(),
-                            address_input: "127.0.0.1:25565".to_string(),
+                            username_input: new_username_input(&state.local_username),
+                            password_input: new_password_input(),
+                            address_input: new_address_input("127.0.0.1:25565"),
                             focused_field: 0,
                             status_message: Some((reason, true)),
                         };
@@ -8754,7 +8772,7 @@ impl BlockGameApp {
                             );
                         } else if state.inventory_open {
                         // 1. Prepare JEI Item Index Catalog & Filter
-                        let search_lower = state.jei_search_text.trim().to_lowercase();
+                        let search_lower = state.jei_search_text.text().trim().to_lowercase();
                         let catalog: Vec<ItemId> = state
                             .item_registry
                             .all_items()
@@ -8980,7 +8998,7 @@ impl BlockGameApp {
                                 let items = blockgame_core::storage::list_network_items(
                                     &world_guard,
                                     &info.chests,
-                                    &state.storage_search_text,
+                                    state.storage_search_text.text(),
                                     state.storage_sort_mode,
                                     &state.item_registry,
                                 );
@@ -10625,7 +10643,7 @@ impl BlockGameApp {
                             }
                         } else if state.screen == AppScreen::InGame && state.chat_open {
                             if up {
-                                state.chat_scroll = (state.chat_scroll + 1).min(100);
+                                state.chat_scroll = (state.chat_scroll + 1).min(500);
                             } else {
                                 state.chat_scroll = state.chat_scroll.saturating_sub(1);
                             }
@@ -11475,7 +11493,7 @@ fn handle_storage_terminal_click(state: &mut AppState, is_right_click: bool) {
         let items = blockgame_core::storage::list_network_items(
             &world_guard,
             &info.chests,
-            &state.storage_search_text,
+            state.storage_search_text.text(),
             state.storage_sort_mode,
             &state.item_registry,
         );
@@ -12516,7 +12534,7 @@ fn handle_jei_panel_click(state: &mut AppState, is_right_click: bool) -> bool {
     let search_h = 24.0;
 
     // Filter catalog
-    let search_lower = state.jei_search_text.trim().to_lowercase();
+    let search_lower = state.jei_search_text.text().trim().to_lowercase();
     let catalog: Vec<ItemId> = state
         .item_registry
         .all_items()
@@ -12626,7 +12644,7 @@ fn find_hovered_item(state: &AppState) -> Option<ItemId> {
     let start_x_jei = screen_w - panel_w - 20.0;
     let start_y_jei = screen_h * 0.5 - 210.0;
 
-    let search_lower = state.jei_search_text.trim().to_lowercase();
+    let search_lower = state.jei_search_text.text().trim().to_lowercase();
     let catalog: Vec<ItemId> = state
         .item_registry
         .all_items()
@@ -12713,7 +12731,7 @@ fn find_hovered_item(state: &AppState) -> Option<ItemId> {
             let items = blockgame_core::storage::list_network_items(
                 &world_guard,
                 &info.chests,
-                &state.storage_search_text,
+                state.storage_search_text.text(),
                 state.storage_sort_mode,
                 &state.item_registry,
             );

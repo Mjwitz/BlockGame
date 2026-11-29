@@ -1833,11 +1833,12 @@ pub async fn render_world_to_image(
             .map(|def| def.id)
             .collect();
 
+        let empty_jei_search = blockgame_core::TextInputState::new(64);
         let jei_params = blockgame_render::ui::JeiParams {
             catalog_items: &all_catalog,
             page: 0,
             total_pages: 1,
-            search_query: "",
+            search_query: &empty_jei_search,
             search_focused: false,
         };
 
@@ -2109,11 +2110,12 @@ pub async fn render_world_to_image(
             .into_iter()
             .map(|def| def.id)
             .collect();
+        let empty_jei_search = blockgame_core::TextInputState::new(64);
         let jei_params = blockgame_render::ui::JeiParams {
             catalog_items: &catalog,
             page: 0,
             total_pages: ((catalog.len() + 47) / 48).max(1),
-            search_query: "",
+            search_query: &empty_jei_search,
             search_focused: false,
         };
 
