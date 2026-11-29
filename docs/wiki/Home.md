@@ -12,7 +12,7 @@
 - **[Farming and Cooking](Farming-and-Cooking)** — Crops & Stem Crops, passive soil Fertilizers (Compost & Bone Fertilizer), Cooking Pot meals, two-tone Hunger/Saturation HUD, status effects, and Herbal Tea.
 - **[Power and Storage](Power-and-Storage)** — EU power generation (Coal, Solar, Wind), tiered Battery Boxes & Cables, Electric Machines, Iron/Gold/Diamond Chests, Powered Storage Terminals, and unique Portable Backpacks.
 - **[Mobs and Breeding](Mobs-and-Breeding)** — Passive animals, species-specific Breeding Feeds & herding, Cow milking, Chicken eggs, hostile monsters, spawning rules, and combat.
-- **[World and Biomes](World-and-Biomes)** — The 20 procedural biomes, macro-biome sizing, lighting, caves, water physics, block orientation persistence, and world saves.
+- **[World and Biomes](World-and-Biomes)** — The 20 procedural biomes, macro-biome sizing, voxel lighting, region-seeded caves, **Deepstone** & depth-curved **Ore Veins**, cellular Water/Lava fluid physics, block orientation persistence, and world saves.
 - **[Multiplayer and Server Guide](Multiplayer-and-Server-Guide)** — Hosting `blockgame_server`, CLI flags, and connecting clients.
 - **[Commands and Permissions](Commands-and-Permissions)** — Console/chat commands (`/gamemode`, `/skills`, waypoints, admin), ranks, groups, and permission nodes.
 - **[Building and Releasing](Building-and-Releasing)** — Automated GitHub Actions builds and manual release packaging.

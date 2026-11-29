@@ -5,16 +5,17 @@
 - **Hunger, Saturation & Status Effects**: Displayed on the HUD `"ST"` gauge with a **two-tone fill** (bright gold for **Saturation**, warm orange for **Hunger**). Sprinting and healing consume saturation first, then hunger. **Hold `Right Click`** (~1.2s) with food to eat with animation, crunch audio, and a crosshair progress bar. Unsafe foods (Rotten Flesh, Raw Chicken, Pufferfish) can apply **Food Poisoning** or **Poison**, which can be cured with brewed **Herbal Tea**. See **[Farming and Cooking](Farming-and-Cooking)** for full details.
 - **Armor**: Displayed above the health bar when equipped. Equip Helmet, Chestplate, Leggings, and Boots in the 4 armor slots on the inventory screen (`E`). Available tiers: **Leather**, **Iron**, **Gold**, and **Diamond**.
 - **Drowning**: Diving underwater displays an oxygen bubble bar. Surfacing refills oxygen; running out of oxygen deals drowning damage.
+- **Lava & Burning**: Stepping into **Lava** slows movement, deals periodic contact damage to players and mobs, and inflicts lingering **Burning** (~3 seconds after exiting Lava) which is immediately extinguished by entering Water.
 
 ## Tools, Weapons & Durability
 - **Tool Tiers**: Wood, Stone, Iron, Gold, and Diamond for Pickaxes, Axes, Shovels, Hoes, and Swords.
-- **Mining Hardness**: Blocks have material hardness and preferred tool types (e.g., Pickaxe for Stone/Ores, Axe for Wood, Shovel for Dirt/Sand/Gravel).
+- **Mining Hardness**: Blocks have material hardness and preferred tool types (e.g., Pickaxe for Stone/Ores, Axe for Wood, Shovel for Dirt/Sand/Gravel). **Deepstone** (drops **Deepstone Cobblestone**) and **Dripstone** require at least a Wooden Pickaxe; natural **Obsidian** requires a Diamond Pickaxe.
 - **Bow & Arrow**: Craft a Bow and Arrows, then `Right Click` with the Bow selected to fire arrows at mobs or targets.
 
 ## Crafting, Smelting, Cooking, Power & Storage
 - **2x2 Inventory Crafting**: Available anytime by pressing `E`.
-- **3x3 Crafting Table**: Place and `Right Click` to unlock full 3x3 recipes (tools, armor, beds, bows, buckets, chests, furnaces, cooking pots, power machines, and backpacks).
-- **Furnace & Electric Furnace**: Smelt ores and roast simple foods (meats, fish, Baked Potatoes) with coal/wood fuel in a standard Furnace, or use EU power in an **Electric Furnace** (`-25 EU/s`).
+- **3x3 Crafting Table**: Place and `Right Click` to unlock full 3x3 recipes (tools, armor, beds, bows, buckets, chests, furnaces, cooking pots, power machines, and backpacks), as well as shapeless recipes like **Mossy Deepstone Cobblestone** (`Deepstone Cobblestone` + any leaves).
+- **Furnace & Electric Furnace**: Smelt ores, **Deepstone Cobblestone → Deepstone**, and roast simple foods (meats, fish, Baked Potatoes) with coal, wood, or a long-burning **Lava Bucket** (~1000s burn time, returning an empty Bucket) in a standard Furnace, or use EU power in an **Electric Furnace** (`-25 EU/s`).
 - **Cooking Pot**: Craft with `5× Iron Ingot + 2× Planks` to cook multi-ingredient stews, omelettes, Sweet Cake, and **Herbal Tea** using a 4-slot shapeless tray and fuel. See **[Farming and Cooking](Farming-and-Cooking)**.
 - **Upgraded Chests**: Store items in **Wooden** (27 slots), **Iron** (45 slots), **Gold** (63 slots), or **Diamond** (81 slots) Chests.
 - **Powered Storage & Backpacks**: Link chests together using **Storage Cables** and a powered **Storage Terminal** with live search and sorting, or carry unique **Leather / Iron / Diamond Backpacks** (`B`). See **[Power and Storage](Power-and-Storage)** for full details.
@@ -34,7 +35,7 @@ BlockGame features an MMO-style progression system saved **per world and per ser
 | :--- | :--- | :--- |
 | **Combat** | Attacking and defeating monsters | Bonus attack damage, critical hit chance, lifesteal on kill, and damage reduction |
 | **Woodcutting** | Chopping logs and tree blocks | Faster chopping speed and bonus log / leaf drops |
-| **Mining** | Mining stone and ore blocks | Faster mining speed and bonus ore / stone drops |
+| **Mining** | Mining stone, **Deepstone**, **Dripstone**, **Obsidian**, and standard or **Deepstone** ore blocks | Faster mining speed and bonus ore / stone drops (including triple-ore chance on Deepstone ores) |
 | **Fishing** | Catching fish and treasure | Larger catch bar, faster bite speed, and higher rare-catch chance |
 | **Digging** | Shoveling dirt, sand, gravel, and clay | Faster digging speed and bonus buried drops |
 | **Farming** | Harvesting crops | Bonus crop yield and seed drops |
