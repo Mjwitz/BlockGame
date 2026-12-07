@@ -345,7 +345,7 @@ impl UiPipeline {
 }
 
 #[derive(Debug, Clone)]
-pub struct JeiParams<'a> {
+pub struct RecipeBrowserParams<'a> {
     pub catalog_items: &'a [ItemId],
     pub page: usize,
     pub total_pages: usize,
@@ -366,6 +366,14 @@ pub struct RecipeModalParams<'a> {
     pub assist_availability: CraftingAssistAvailability,
     pub missing_slots: [bool; 9],
     pub status_message: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecipeModalHitContext {
+    pub can_go_back: bool,
+    pub total_recipes: usize,
+    pub is_world_gen: bool,
+    pub assist_visible: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4043,7 +4051,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         Self::build_inventory_screen_with_armor(
@@ -4075,7 +4083,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
         armor: &[ItemSlot; 4],
     ) {
@@ -4385,7 +4393,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         mesh.clear();
@@ -4619,7 +4627,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         mesh.clear();
@@ -5050,7 +5058,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         mesh.clear();
@@ -5196,7 +5204,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &'a ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
         hovered_item_name: &mut Option<&'a str>,
     ) {
@@ -5342,7 +5350,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         mesh.clear();
@@ -5434,7 +5442,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         mesh.clear();
@@ -5537,7 +5545,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         mesh.clear();
@@ -5645,7 +5653,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         mesh.clear();
@@ -5727,7 +5735,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         mesh.clear();
@@ -5858,7 +5866,7 @@ impl UiBuilder {
         cursor_held: &ItemSlot,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
-        jei_params: Option<&JeiParams>,
+        jei_params: Option<&RecipeBrowserParams>,
         recipe_modal: Option<&RecipeModalParams>,
     ) {
         let title = backpack.title_with_id(backpack_id);
@@ -6064,20 +6072,72 @@ impl UiBuilder {
         }
     }
 
-    /// Hit-tests cursor coordinates `(cx, cy)` against the Recipe Modal controls.
-    #[allow(clippy::too_many_arguments)]
+    /// Returns the pagination header text (`"Search <p>/<t>"` or `"<Tab> <p>/<t>"`).
+    pub fn recipe_browser_header_label(
+        active_tab: ItemCategory,
+        search_active: bool,
+        page: usize,
+        total_pages: usize,
+    ) -> String {
+        if search_active {
+            format!("Search {}/{}", page + 1, total_pages.max(1))
+        } else {
+            format!(
+                "{} {}/{}",
+                active_tab.label(),
+                page + 1,
+                total_pages.max(1)
+            )
+        }
+    }
+
+    /// Returns Controller Virtual Cursor D-pad snap targets for the Recipe Browser panel.
+    pub fn recipe_browser_snap_rects(screen_w: f32, screen_h: f32) -> Vec<[f32; 4]> {
+        let layout = Self::recipe_browser_layout(screen_w, screen_h);
+        let mut rects = Vec::with_capacity(9 + 2 + layout.slot_rects.len() + 1);
+        rects.extend_from_slice(&layout.tab_rects);
+        rects.push(layout.prev_btn);
+        rects.push(layout.next_btn);
+        rects.extend_from_slice(&layout.slot_rects);
+        rects.push(layout.search_rect);
+        rects
+    }
+
+    /// Returns Controller Virtual Cursor D-pad snap targets for the Recipe Modal popup.
+    pub fn recipe_modal_snap_rects(
+        screen_w: f32,
+        screen_h: f32,
+        ctx: RecipeModalHitContext,
+    ) -> Vec<[f32; 4]> {
+        let layout = Self::recipe_modal_layout(screen_w, screen_h);
+        let mut rects = Vec::with_capacity(16);
+        if ctx.can_go_back {
+            rects.push(layout.back_btn);
+        }
+        if ctx.total_recipes > 1 {
+            rects.push(layout.prev_btn);
+            rects.push(layout.next_btn);
+        }
+        if !ctx.is_world_gen {
+            rects.extend_from_slice(&layout.input_slots);
+            rects.push(layout.output_slot);
+            if ctx.assist_visible {
+                rects.push(layout.assist_btn);
+            }
+        }
+        rects.push(layout.close_btn);
+        rects
+    }
+
+    /// Hit-tests `cursor_pos` against the Recipe Modal controls.
     pub fn hit_test_recipe_modal(
         screen_w: f32,
         screen_h: f32,
-        cx: f32,
-        cy: f32,
-        can_go_back: bool,
-        total_recipes: usize,
-        is_world_gen: bool,
-        assist_visible: bool,
+        cursor_pos: [f32; 2],
+        ctx: RecipeModalHitContext,
     ) -> RecipeModalHit {
         let layout = Self::recipe_modal_layout(screen_w, screen_h);
-        let p = [cx, cy];
+        let p = cursor_pos;
 
         let mb = layout.modal_bounds;
         if !Self::is_rect_hovered(p, mb[0], mb[1], mb[2], mb[3]) {
@@ -6089,14 +6149,14 @@ impl UiBuilder {
             return RecipeModalHit::Close;
         }
 
-        if can_go_back {
+        if ctx.can_go_back {
             let bb = layout.back_btn;
             if Self::is_rect_hovered(p, bb[0], bb[1], bb[2], bb[3]) {
                 return RecipeModalHit::Back;
             }
         }
 
-        if total_recipes > 1 {
+        if ctx.total_recipes > 1 {
             let pr = layout.prev_btn;
             if Self::is_rect_hovered(p, pr[0], pr[1], pr[2], pr[3]) {
                 return RecipeModalHit::PrevVariant;
@@ -6107,7 +6167,7 @@ impl UiBuilder {
             }
         }
 
-        if !is_world_gen {
+        if !ctx.is_world_gen {
             for (idx, r) in layout.input_slots.iter().enumerate() {
                 if Self::is_rect_hovered(p, r[0], r[1], r[2], r[3]) {
                     return RecipeModalHit::InputSlot(idx);
@@ -6117,7 +6177,7 @@ impl UiBuilder {
             if Self::is_rect_hovered(p, ob[0], ob[1], ob[2], ob[3]) {
                 return RecipeModalHit::OutputSlot;
             }
-            if assist_visible {
+            if ctx.assist_visible {
                 let ab = layout.assist_btn;
                 if Self::is_rect_hovered(p, ab[0], ab[1], ab[2], ab[3]) {
                     return RecipeModalHit::AssistButton;
@@ -6128,12 +6188,12 @@ impl UiBuilder {
         RecipeModalHit::Inside
     }
 
-    /// Draws the 9-tab Recipe Browser Item Index Grid, Pagination, and Search Bar on the right side.
+    /// Draws the 9-tab Recipe Browser grid, pagination header, and search bar on the right side.
     pub fn draw_jei_panel(
         mesh: &mut UiMesh,
         screen_w: f32,
         screen_h: f32,
-        params: &JeiParams,
+        params: &RecipeBrowserParams,
         cursor_pos: [f32; 2],
         registry: &ItemRegistry,
         hovered_item_name: &mut Option<&str>,
@@ -6207,16 +6267,12 @@ impl UiBuilder {
             [0.95, 0.95, 0.95, 1.0],
         );
 
-        let page_text = if params.search_active {
-            format!("Search {}/{}", params.page + 1, params.total_pages.max(1))
-        } else {
-            format!(
-                "{} {}/{}",
-                params.active_tab.label(),
-                params.page + 1,
-                params.total_pages.max(1)
-            )
-        };
+        let page_text = Self::recipe_browser_header_label(
+            params.active_tab,
+            params.search_active,
+            params.page,
+            params.total_pages,
+        );
         let char_w = 7.5;
         let spacing = 0.8;
         let text_w = Self::string_width(&page_text, char_w, spacing);
@@ -6851,12 +6907,19 @@ impl UiBuilder {
                         "Missing Items".to_string(),
                         "Missing highlighted ingredients",
                     ),
-                    CraftingAssistAvailability::WrongStation(msg) => (
+                    CraftingAssistAvailability::WrongStation(req) => (
                         [0.35, 0.38, 0.44, 0.85],
                         [0.16, 0.17, 0.20, 0.90],
                         [0.72, 0.76, 0.82, 0.90],
-                        msg.to_string(),
-                        msg,
+                        req.label().to_string(),
+                        req.label(),
+                    ),
+                    CraftingAssistAvailability::TargetFull => (
+                        [0.55, 0.45, 0.25, 0.90],
+                        [0.22, 0.19, 0.13, 0.92],
+                        [0.95, 0.85, 0.55, 0.95],
+                        "Slots Full".to_string(),
+                        "Loaded slots are at max stack",
                     ),
                     CraftingAssistAvailability::Hidden => unreachable!(),
                 };
@@ -15324,7 +15387,7 @@ mod tests {
         let registry = ItemRegistry::new();
         let catalog = [ItemId::DIAMOND_PICKAXE, ItemId::IRON_INGOT, ItemId::CHEST];
         let jei_q = blockgame_core::TextInputState::new(64).with_text("pick");
-        let params = JeiParams {
+        let params = RecipeBrowserParams {
             catalog_items: &catalog,
             page: 0,
             total_pages: 1,
@@ -15366,6 +15429,7 @@ mod tests {
                 None,
             ],
             output: ItemSlot::new(ItemId::DIAMOND_PICKAXE, 1),
+            is_shapeless: false,
         };
         let params = RecipeModalParams {
             target_item: ItemId::DIAMOND_PICKAXE,
@@ -15401,6 +15465,7 @@ mod tests {
             category: blockgame_core::crafting::RecipeCategory::WorldGen,
             inputs: [None; 9],
             output: ItemSlot::new(ItemId::DIRT, 1),
+            is_shapeless: false,
         };
         let params = RecipeModalParams {
             target_item: ItemId::DIRT,
@@ -15432,18 +15497,25 @@ mod tests {
         let registry = ItemRegistry::new();
         let catalog = registry.catalog_items(ItemCategory::Building, "");
         let empty_q = blockgame_core::TextInputState::new(64);
-        let params = JeiParams {
+        let params = RecipeBrowserParams {
             catalog_items: &catalog,
             page: 0,
-            total_pages: 2,
+            total_pages: 3,
             search_query: &empty_q,
             search_focused: false,
             active_tab: ItemCategory::Building,
             search_active: false,
         };
 
-        // Check bounds across standard & scaled logical viewport dimensions (1.0x, 1.25x, 1.5x)
-        for &(w, h) in &[(1280.0, 720.0), (1024.0, 576.0), (853.0, 480.0)] {
+        // Check bounds across scaled virtual dimensions (0.75x..1.5x at 1080p) and compact viewports
+        for &(w, h) in &[
+            (2560.0, 1440.0),
+            (1920.0, 1080.0),
+            (1536.0, 864.0),
+            (1280.0, 720.0),
+            (1024.0, 576.0),
+            (853.0, 480.0),
+        ] {
             let layout = UiBuilder::recipe_browser_layout(w, h);
             assert_eq!(layout.panel_w, 260.0);
             assert!(layout.panel_bounds[1] >= 0.0);
@@ -15463,11 +15535,46 @@ mod tests {
             }
         }
 
-        // At 1280x720 (1.0x scale), panel stays clear of centered 9-slot inventory
+        // At 1920x1080 across UI scales (0.75x, 1.0x, 1.25x, 1.5x), Recipe Browser clears centered inventory
+        for &scale in &[0.75_f32, 1.0, 1.25, 1.5] {
+            let vw = 1920.0 / scale;
+            let vh = 1080.0 / scale;
+            let layout = UiBuilder::recipe_browser_layout(vw, vh);
+            let inv_bounds = UiBuilder::inventory_panel_bounds(vw, vh, 2);
+            assert!(layout.panel_bounds[0] > inv_bounds.x + inv_bounds.w);
+        }
+
+        // At 1280x720 (1.0x scale), panel also stays clear of centered 9-slot inventory
         let layout_720 = UiBuilder::recipe_browser_layout(1280.0, 720.0);
-        let inv_w = 9.0 * UiBuilder::SLOT_SIZE + 8.0 * UiBuilder::SLOT_GAP;
-        let inv_right = (1280.0 + inv_w) * 0.5;
-        assert!(layout_720.panel_bounds[0] > inv_right);
+        let inv_bounds_720 = UiBuilder::inventory_panel_bounds(1280.0, 720.0, 2);
+        assert!(layout_720.panel_bounds[0] > inv_bounds_720.x + inv_bounds_720.w);
+
+        // Header label distinguishes browsing vs global search mode and draws non-empty meshes
+        assert_eq!(
+            UiBuilder::recipe_browser_header_label(ItemCategory::Building, false, 0, 3),
+            "Building 1/3"
+        );
+        assert_eq!(
+            UiBuilder::recipe_browser_header_label(ItemCategory::Building, true, 0, 2),
+            "Search 1/2"
+        );
+        let search_q = blockgame_core::TextInputState::new(64).with_text("sword");
+        let search_params = RecipeBrowserParams {
+            catalog_items: &catalog[..1],
+            page: 0,
+            total_pages: 1,
+            search_query: &search_q,
+            search_focused: true,
+            active_tab: ItemCategory::Building,
+            search_active: true,
+        };
+        let mut browse_mesh = UiMesh::new();
+        let mut search_mesh = UiMesh::new();
+        let mut hovered = None;
+        UiBuilder::draw_jei_panel(&mut browse_mesh, 1280.0, 720.0, &params, [0.0, 0.0], &registry, &mut hovered);
+        UiBuilder::draw_jei_panel(&mut search_mesh, 1280.0, 720.0, &search_params, [0.0, 0.0], &registry, &mut hovered);
+        assert!(browse_mesh.indices.len() > 0 && search_mesh.indices.len() > 0);
+        assert_ne!(browse_mesh.vertices.len(), search_mesh.vertices.len());
 
         // Hit-test & hover tooltip for every tab
         for (i, tab) in ItemCategory::ALL_TABS.iter().enumerate() {
@@ -15525,6 +15632,13 @@ mod tests {
             UiBuilder::hit_test_recipe_browser(1280.0, 720.0, 50.0, 50.0),
             None
         );
+
+        // D-pad Virtual Cursor snap rects cover 9 tabs + 2 page buttons + 48 slots + 1 search bar = 60 targets
+        let snap_rects = UiBuilder::recipe_browser_snap_rects(1280.0, 720.0);
+        assert_eq!(snap_rects.len(), 60);
+        assert!(snap_rects.contains(&layout_720.tab_rects[0]));
+        assert!(snap_rects.contains(&layout_720.tab_rects[8]));
+        assert!(snap_rects.contains(&layout_720.search_rect));
     }
 
     #[test]
@@ -15545,6 +15659,7 @@ mod tests {
                 None,
             ],
             output: ItemSlot::new(ItemId::DIAMOND_PICKAXE, 1),
+            is_shapeless: false,
         };
 
         let layout = UiBuilder::recipe_modal_layout(1280.0, 720.0);
@@ -15553,11 +15668,31 @@ mod tests {
         let bx = layout.back_btn[0] + 10.0;
         let by = layout.back_btn[1] + 10.0;
         assert_eq!(
-            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, bx, by, true, 2, false, true),
+            UiBuilder::hit_test_recipe_modal(
+                1280.0,
+                720.0,
+                [bx, by],
+                RecipeModalHitContext {
+                    can_go_back: true,
+                    total_recipes: 2,
+                    is_world_gen: false,
+                    assist_visible: true,
+                },
+            ),
             RecipeModalHit::Back
         );
         assert_eq!(
-            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, bx, by, false, 2, false, true),
+            UiBuilder::hit_test_recipe_modal(
+                1280.0,
+                720.0,
+                [bx, by],
+                RecipeModalHitContext {
+                    can_go_back: false,
+                    total_recipes: 2,
+                    is_world_gen: false,
+                    assist_visible: true,
+                },
+            ),
             RecipeModalHit::Inside
         );
 
@@ -15566,12 +15701,13 @@ mod tests {
             UiBuilder::hit_test_recipe_modal(
                 1280.0,
                 720.0,
-                layout.prev_btn[0] + 5.0,
-                layout.prev_btn[1] + 5.0,
-                false,
-                2,
-                false,
-                true,
+                [layout.prev_btn[0] + 5.0, layout.prev_btn[1] + 5.0],
+                RecipeModalHitContext {
+                    can_go_back: false,
+                    total_recipes: 2,
+                    is_world_gen: false,
+                    assist_visible: true,
+                },
             ),
             RecipeModalHit::PrevVariant
         );
@@ -15579,12 +15715,13 @@ mod tests {
             UiBuilder::hit_test_recipe_modal(
                 1280.0,
                 720.0,
-                layout.next_btn[0] + 5.0,
-                layout.next_btn[1] + 5.0,
-                false,
-                1,
-                false,
-                true,
+                [layout.next_btn[0] + 5.0, layout.next_btn[1] + 5.0],
+                RecipeModalHitContext {
+                    can_go_back: false,
+                    total_recipes: 1,
+                    is_world_gen: false,
+                    assist_visible: true,
+                },
             ),
             RecipeModalHit::Inside
         );
@@ -15593,19 +15730,76 @@ mod tests {
         let ax = layout.assist_btn[0] + 20.0;
         let ay = layout.assist_btn[1] + 10.0;
         assert_eq!(
-            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, ax, ay, false, 1, false, true),
+            UiBuilder::hit_test_recipe_modal(
+                1280.0,
+                720.0,
+                [ax, ay],
+                RecipeModalHitContext {
+                    can_go_back: false,
+                    total_recipes: 1,
+                    is_world_gen: false,
+                    assist_visible: true,
+                },
+            ),
             RecipeModalHit::AssistButton
         );
         assert_eq!(
-            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, ax, ay, false, 1, false, false),
+            UiBuilder::hit_test_recipe_modal(
+                1280.0,
+                720.0,
+                [ax, ay],
+                RecipeModalHitContext {
+                    can_go_back: false,
+                    total_recipes: 1,
+                    is_world_gen: false,
+                    assist_visible: false,
+                },
+            ),
             RecipeModalHit::Inside
         );
         assert_eq!(
-            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, ax, ay, false, 1, true, true),
+            UiBuilder::hit_test_recipe_modal(
+                1280.0,
+                720.0,
+                [ax, ay],
+                RecipeModalHitContext {
+                    can_go_back: false,
+                    total_recipes: 1,
+                    is_world_gen: true,
+                    assist_visible: true,
+                },
+            ),
             RecipeModalHit::Inside
         );
 
-        // Render geometry compares across Ready, MissingIngredients + red highlights, WrongStation, Hidden
+        // Verify D-pad snap rects include/exclude conditional modal controls
+        let full_snap = UiBuilder::recipe_modal_snap_rects(
+            1280.0,
+            720.0,
+            RecipeModalHitContext {
+                can_go_back: true,
+                total_recipes: 3,
+                is_world_gen: false,
+                assist_visible: true,
+            },
+        );
+        assert_eq!(full_snap.len(), 15);
+        assert!(full_snap.contains(&layout.back_btn));
+        assert!(full_snap.contains(&layout.assist_btn));
+
+        let world_gen_snap = UiBuilder::recipe_modal_snap_rects(
+            1280.0,
+            720.0,
+            RecipeModalHitContext {
+                can_go_back: false,
+                total_recipes: 1,
+                is_world_gen: true,
+                assist_visible: false,
+            },
+        );
+        assert_eq!(world_gen_snap, vec![layout.close_btn]);
+
+        // Render geometry compares across Ready, MissingIngredients + red highlights, WrongStation, TargetFull, Hidden
         let render_case = |avail: CraftingAssistAvailability, missing: [bool; 9], can_back: bool, cursor: [f32; 2]| {
             let mut mesh = UiMesh::new();
             let mut hovered = None;
@@ -15633,7 +15827,15 @@ mod tests {
             [ax, ay],
         );
         let (v_wrong, hov_wrong) = render_case(
-            CraftingAssistAvailability::WrongStation("Needs Crafting Table"),
+            CraftingAssistAvailability::WrongStation(
+                blockgame_core::recipe_browser::RequiredStation::CraftingTable,
+            ),
+            [false; 9],
+            false,
+            [ax, ay],
+        );
+        let (v_full, hov_full) = render_case(
+            CraftingAssistAvailability::TargetFull,
             [false; 9],
             false,
             [ax, ay],
@@ -15642,9 +15844,11 @@ mod tests {
         assert!(v_ready > v_hidden);
         assert!(v_missing > v_hidden);
         assert!(v_wrong > v_hidden);
+        assert!(v_full > v_hidden);
         assert_eq!(hov_ready, Some("Click: Move 1x | Shift+Click: Move Max"));
         assert_eq!(hov_missing, Some("Missing highlighted ingredients"));
         assert_eq!(hov_wrong, Some("Needs Crafting Table"));
+        assert_eq!(hov_full, Some("Loaded slots are at max stack"));
 
         // Controller footer renders both modes cleanly
         let mut foot_browse = UiMesh::new();

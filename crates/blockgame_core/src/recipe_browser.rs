@@ -4,25 +4,35 @@ use crate::crafting::{CraftingGrid, DisplayRecipe, RecipeCategory};
 use crate::item::{Inventory, ItemId, ItemRegistry, ItemSlot};
 use crate::world::CookingPotState;
 
-/// Station context in which the Recipe Browser and Crafting Assist operate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RecipeBrowserStation {
+/// Station context (plus read-only target state) in which Crafting Assist operates.
+#[derive(Debug, Clone, Copy)]
+pub enum AssistStationRef<'a> {
     /// Non-crafting/non-assist screens (Chest, Backpack, Furnace, Storage Terminal, Power machines).
     None,
     /// Player inventory 2x2 crafting grid.
-    Crafting2x2,
+    Crafting2x2(&'a CraftingGrid),
     /// Placed Crafting Table 3x3 grid.
-    Crafting3x3,
+    Crafting3x3(&'a CraftingGrid),
     /// Placed Cooking Pot (4 ingredient slots).
-    CookingPot,
+    CookingPot(&'a CookingPotState),
 }
 
-/// Read-only view of the active station's input state for evaluation and smart variant selection.
-#[derive(Debug, Clone, Copy)]
-pub enum StationTargetRef<'a> {
-    None,
-    CraftingGrid(&'a CraftingGrid),
-    CookingPot(&'a CookingPotState),
+/// Required crafting station when an open screen cannot craft the inspected recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequiredStation {
+    CraftingTable,
+    CookingPot,
+    CraftingGrid,
+}
+
+impl RequiredStation {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CraftingTable => "Needs Crafting Table",
+            Self::CookingPot => "Needs Cooking Pot",
+            Self::CraftingGrid => "Needs Crafting Grid",
+        }
+    }
 }
 
 /// Availability state of the Crafting Assist button for a given recipe and station context.
@@ -31,9 +41,11 @@ pub enum CraftingAssistAvailability {
     /// Button is hidden (Smelting, WorldGen, or non-crafting screen).
     Hidden,
     /// Recipe belongs to a different station than the currently open one.
-    WrongStation(&'static str),
-    /// Station matches, but required ingredients cannot be supplied (or target stacks are full).
+    WrongStation(RequiredStation),
+    /// Station matches, but required ingredients cannot be supplied.
     MissingIngredients,
+    /// Loaded recipe slots are already at maximum stack size.
+    TargetFull,
     /// Ready to transfer `1` set (click) or up to `max_sets` complete sets (Shift+Click).
     Ready { max_sets: u16 },
 }
@@ -61,8 +73,9 @@ pub struct CraftingAssistEvaluation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferError {
     Hidden,
-    WrongStation(&'static str),
+    WrongStation(RequiredStation),
     MissingIngredients,
+    TargetFull,
     InventoryFull,
 }
 
@@ -70,8 +83,9 @@ impl TransferError {
     pub const fn user_message(self) -> &'static str {
         match self {
             Self::Hidden => "Crafting Assist unavailable on this screen.",
-            Self::WrongStation(msg) => msg,
+            Self::WrongStation(station) => station.label(),
             Self::MissingIngredients => "Missing required ingredients.",
+            Self::TargetFull => "Loaded slots are at max stack.",
             Self::InventoryFull => "Inventory full: free a slot to clear grid.",
         }
     }
@@ -180,82 +194,127 @@ impl RecipeModalState {
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status_message = Some(msg.into());
     }
-
-    pub fn clear_status(&mut self) {
-        self.status_message = None;
-    }
 }
 
 /// Checks station compatibility between an open UI station and a display recipe category.
 fn check_station_compatibility(
-    station: RecipeBrowserStation,
+    station: AssistStationRef<'_>,
     category: RecipeCategory,
 ) -> Result<(), CraftingAssistAvailability> {
     match (station, category) {
-        (RecipeBrowserStation::None, _)
+        (AssistStationRef::None, _)
         | (_, RecipeCategory::Smelting | RecipeCategory::WorldGen) => {
             Err(CraftingAssistAvailability::Hidden)
         }
-        (RecipeBrowserStation::Crafting2x2, RecipeCategory::Crafting2x2)
+        (AssistStationRef::Crafting2x2(_), RecipeCategory::Crafting2x2)
         | (
-            RecipeBrowserStation::Crafting3x3,
+            AssistStationRef::Crafting3x3(_),
             RecipeCategory::Crafting2x2 | RecipeCategory::Crafting3x3,
         )
-        | (RecipeBrowserStation::CookingPot, RecipeCategory::CookingPot) => Ok(()),
-        (RecipeBrowserStation::Crafting2x2, RecipeCategory::Crafting3x3) => {
-            Err(CraftingAssistAvailability::WrongStation(
-                "Needs Crafting Table",
-            ))
-        }
+        | (AssistStationRef::CookingPot(_), RecipeCategory::CookingPot) => Ok(()),
+        (AssistStationRef::Crafting2x2(_), RecipeCategory::Crafting3x3)
+        | (AssistStationRef::CookingPot(_), RecipeCategory::Crafting3x3) => Err(
+            CraftingAssistAvailability::WrongStation(RequiredStation::CraftingTable),
+        ),
         (
-            RecipeBrowserStation::Crafting2x2 | RecipeBrowserStation::Crafting3x3,
+            AssistStationRef::Crafting2x2(_) | AssistStationRef::Crafting3x3(_),
             RecipeCategory::CookingPot,
         ) => Err(CraftingAssistAvailability::WrongStation(
-            "Needs Cooking Pot",
+            RequiredStation::CookingPot,
         )),
-        (RecipeBrowserStation::CookingPot, RecipeCategory::Crafting3x3) => {
-            Err(CraftingAssistAvailability::WrongStation(
-                "Needs Crafting Table",
-            ))
-        }
-        (RecipeBrowserStation::CookingPot, RecipeCategory::Crafting2x2) => {
-            Err(CraftingAssistAvailability::WrongStation(
-                "Needs Crafting Grid",
-            ))
-        }
+        (AssistStationRef::CookingPot(_), RecipeCategory::Crafting2x2) => Err(
+            CraftingAssistAvailability::WrongStation(RequiredStation::CraftingGrid),
+        ),
     }
 }
 
-fn is_same_recipe_crafting_grid(recipe: &DisplayRecipe, grid: &CraftingGrid) -> bool {
+/// Matches a loaded `CraftingGrid` against `recipe`, supporting shifted shaped patterns and
+/// reordered shapeless placements. Returns `(display_idx, gx, gy)` cell mappings on match.
+fn match_same_recipe_crafting_grid(
+    recipe: &DisplayRecipe,
+    grid: &CraftingGrid,
+) -> Option<Vec<(usize, usize, usize)>> {
     if grid.is_empty() {
-        return false;
+        return None;
     }
-    for gy in 0..3 {
-        for gx in 0..3 {
-            let idx = gy * 3 + gx;
-            let expected = recipe.inputs[idx];
-            if gx >= grid.width || gy >= grid.height {
-                if expected.is_some() {
-                    return false;
+    let reqs: Vec<(usize, ItemId)> = recipe
+        .inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| item.map(|id| (idx, id)))
+        .collect();
+    if reqs.is_empty() {
+        return None;
+    }
+
+    if recipe.is_shapeless {
+        let mut grid_cells = Vec::new();
+        for gy in 0..grid.height {
+            for gx in 0..grid.width {
+                let slot = grid.get(gx, gy);
+                if !slot.is_empty() {
+                    grid_cells.push((gx, gy, slot.item_id));
                 }
-                continue;
             }
-            let actual = grid.get(gx, gy);
-            match expected {
-                Some(req_id) => {
-                    if actual.is_empty() || actual.item_id != req_id {
-                        return false;
+        }
+        if grid_cells.len() != reqs.len() {
+            return None;
+        }
+        let mut used = vec![false; grid_cells.len()];
+        let mut mapping = Vec::with_capacity(reqs.len());
+        for (display_idx, req_id) in reqs {
+            let found = grid_cells
+                .iter()
+                .enumerate()
+                .position(|(i, &(_, _, cid))| !used[i] && cid == req_id)?;
+            used[found] = true;
+            mapping.push((display_idx, grid_cells[found].0, grid_cells[found].1));
+        }
+        Some(mapping)
+    } else {
+        let mut min_rx = 3usize;
+        let mut min_ry = 3usize;
+        let mut max_rx = 0usize;
+        let mut max_ry = 0usize;
+        for &(idx, _) in &reqs {
+            let rx = idx % 3;
+            let ry = idx / 3;
+            min_rx = min_rx.min(rx);
+            min_ry = min_ry.min(ry);
+            max_rx = max_rx.max(rx);
+            max_ry = max_ry.max(ry);
+        }
+        let r_w = max_rx - min_rx + 1;
+        let r_h = max_ry - min_ry + 1;
+
+        let (min_gx, min_gy, g_w, g_h) = grid.bounding_box()?;
+        if g_w != r_w || g_h != r_h {
+            return None;
+        }
+
+        let mut mapping = Vec::with_capacity(reqs.len());
+        for dy in 0..r_h {
+            for dx in 0..r_w {
+                let display_idx = (min_ry + dy) * 3 + (min_rx + dx);
+                let expected = recipe.inputs[display_idx];
+                let actual = grid.get(min_gx + dx, min_gy + dy);
+                match expected {
+                    Some(req_id) => {
+                        if actual.is_empty() || actual.item_id != req_id {
+                            return None;
+                        }
+                        mapping.push((display_idx, min_gx + dx, min_gy + dy));
                     }
-                }
-                None => {
-                    if !actual.is_empty() {
-                        return false;
+                    None => {
+                        if !actual.is_empty() {
+                            return None;
+                        }
                     }
                 }
             }
         }
+        Some(mapping)
     }
-    true
 }
 
 /// Extracts `(display_slot_idx, ItemId)` pairs for a Cooking Pot display recipe.
@@ -329,151 +388,173 @@ fn add_slot_counts_by_id(slots: &[ItemSlot], map: &mut HashMap<ItemId, u32>) {
     }
 }
 
+fn compute_supply_cap<K: Eq + std::hash::Hash>(
+    orig_pool: &HashMap<K, u32>,
+    needed: &HashMap<K, u32>,
+) -> u16 {
+    let mut supply_cap = u16::MAX;
+    for (key, &needed_count) in needed {
+        let total = orig_pool.get(key).copied().unwrap_or(0);
+        let sets = (total / needed_count).min(u16::MAX as u32) as u16;
+        supply_cap = supply_cap.min(sets);
+    }
+    supply_cap
+}
+
+/// Evaluates top-up Crafting Assist when the station already holds the same recipe.
+fn evaluate_top_up_slots(
+    reqs: &[(usize, ItemId, ItemSlot)],
+    inventory: &Inventory,
+    registry: &ItemRegistry,
+) -> CraftingAssistEvaluation {
+    let mut missing_slots = [false; 9];
+    if reqs.is_empty() {
+        return CraftingAssistEvaluation {
+            availability: CraftingAssistAvailability::Hidden,
+            missing_slots,
+        };
+    }
+
+    let mut inv_pool: HashMap<SlotMatchKey, u32> = HashMap::new();
+    for slot in &inventory.slots {
+        if !slot.is_empty() {
+            *inv_pool.entry(SlotMatchKey::from_slot(slot)).or_insert(0) += slot.count as u32;
+        }
+    }
+    let orig_pool = inv_pool.clone();
+
+    let mut needed_per_key: HashMap<SlotMatchKey, u32> = HashMap::new();
+    let mut headroom_cap = u16::MAX;
+
+    for &(display_idx, req_id, existing) in reqs {
+        let max_stack = registry.max_stack_size(req_id);
+        let slot_headroom = max_stack.saturating_sub(existing.count);
+        headroom_cap = headroom_cap.min(slot_headroom);
+
+        let key = SlotMatchKey::from_slot(&existing);
+        *needed_per_key.entry(key).or_insert(0) += 1;
+
+        if slot_headroom == 0 {
+            continue;
+        }
+
+        match inv_pool.get_mut(&key) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => missing_slots[display_idx] = true,
+        }
+    }
+
+    if headroom_cap == 0 {
+        return CraftingAssistEvaluation {
+            availability: CraftingAssistAvailability::TargetFull,
+            missing_slots: [false; 9],
+        };
+    }
+
+    if missing_slots.iter().any(|&m| m) {
+        return CraftingAssistEvaluation {
+            availability: CraftingAssistAvailability::MissingIngredients,
+            missing_slots,
+        };
+    }
+
+    let max_sets = headroom_cap.min(compute_supply_cap(&orig_pool, &needed_per_key));
+    let availability = if max_sets == 0 {
+        CraftingAssistAvailability::MissingIngredients
+    } else {
+        CraftingAssistAvailability::Ready { max_sets }
+    };
+    CraftingAssistEvaluation {
+        availability,
+        missing_slots,
+    }
+}
+
+/// Evaluates replace-mode Crafting Assist against combined inventory + station slots.
+fn evaluate_replace_slots(
+    reqs: &[(usize, ItemId)],
+    station_slots: &[ItemSlot],
+    inventory: &Inventory,
+    registry: &ItemRegistry,
+) -> CraftingAssistEvaluation {
+    let mut missing_slots = [false; 9];
+    if reqs.is_empty() {
+        return CraftingAssistEvaluation {
+            availability: CraftingAssistAvailability::Hidden,
+            missing_slots,
+        };
+    }
+
+    let mut pool: HashMap<ItemId, u32> = HashMap::new();
+    add_slot_counts_by_id(&inventory.slots, &mut pool);
+    add_slot_counts_by_id(station_slots, &mut pool);
+    let orig_pool = pool.clone();
+
+    let mut needed_per_id: HashMap<ItemId, u32> = HashMap::new();
+    let mut stack_cap = u16::MAX;
+
+    for &(display_idx, req_id) in reqs {
+        *needed_per_id.entry(req_id).or_insert(0) += 1;
+        stack_cap = stack_cap.min(registry.max_stack_size(req_id));
+
+        match pool.get_mut(&req_id) {
+            Some(count) if *count > 0 => *count -= 1,
+            _ => missing_slots[display_idx] = true,
+        }
+    }
+
+    if missing_slots.iter().any(|&m| m) || stack_cap == 0 {
+        return CraftingAssistEvaluation {
+            availability: CraftingAssistAvailability::MissingIngredients,
+            missing_slots,
+        };
+    }
+
+    let max_sets = stack_cap.min(compute_supply_cap(&orig_pool, &needed_per_id));
+    let availability = if max_sets == 0 {
+        CraftingAssistAvailability::MissingIngredients
+    } else {
+        CraftingAssistAvailability::Ready { max_sets }
+    };
+    CraftingAssistEvaluation {
+        availability,
+        missing_slots,
+    }
+}
+
 fn evaluate_crafting_grid_assist(
     recipe: &DisplayRecipe,
     grid: &CraftingGrid,
     inventory: &Inventory,
     registry: &ItemRegistry,
 ) -> CraftingAssistEvaluation {
-    let mut missing_slots = [false; 9];
-
-    // Guard against grid dimension mismatch.
+    let mut reqs = Vec::with_capacity(9);
     for (idx, item) in recipe.inputs.iter().enumerate() {
-        if item.is_some() {
+        if let Some(req_id) = *item {
             let gx = idx % 3;
             let gy = idx / 3;
             if gx >= grid.width || gy >= grid.height {
                 return CraftingAssistEvaluation {
                     availability: CraftingAssistAvailability::WrongStation(
-                        "Needs Crafting Table",
+                        RequiredStation::CraftingTable,
                     ),
-                    missing_slots,
+                    missing_slots: [false; 9],
                 };
             }
+            reqs.push((idx, req_id));
         }
     }
 
-    let same_recipe = is_same_recipe_crafting_grid(recipe, grid);
-
-    if same_recipe {
-        let mut inv_pool: HashMap<SlotMatchKey, u32> = HashMap::new();
-        for slot in &inventory.slots {
-            if !slot.is_empty() {
-                *inv_pool.entry(SlotMatchKey::from_slot(slot)).or_insert(0) += slot.count as u32;
-            }
-        }
-        let orig_pool = inv_pool.clone();
-
-        let mut needed_per_key: HashMap<SlotMatchKey, u32> = HashMap::new();
-        let mut headroom_cap = u16::MAX;
-        let mut any_req = false;
-
-        for (idx, item) in recipe.inputs.iter().enumerate() {
-            let Some(req_id) = *item else {
-                continue;
-            };
-            any_req = true;
-            let gx = idx % 3;
-            let gy = idx / 3;
-            let existing = grid.get(gx, gy);
-            let max_stack = registry.max_stack_size(req_id);
-            let slot_headroom = max_stack.saturating_sub(existing.count);
-            headroom_cap = headroom_cap.min(slot_headroom);
-
-            let key = SlotMatchKey::from_slot(&existing);
-            *needed_per_key.entry(key).or_insert(0) += 1;
-
-            if slot_headroom == 0 {
-                continue;
-            }
-
-            let avail = inv_pool.get_mut(&key);
-            match avail {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
-                }
-                _ => {
-                    missing_slots[idx] = true;
-                }
-            }
-        }
-
-        if !any_req || missing_slots.iter().any(|&m| m) || headroom_cap == 0 {
-            return CraftingAssistEvaluation {
-                availability: CraftingAssistAvailability::MissingIngredients,
-                missing_slots,
-            };
-        }
-
-        let mut supply_cap = u16::MAX;
-        for (key, needed) in needed_per_key {
-            let total = orig_pool.get(&key).copied().unwrap_or(0);
-            let sets = (total / needed).min(u16::MAX as u32) as u16;
-            supply_cap = supply_cap.min(sets);
-        }
-
-        let max_sets = headroom_cap.min(supply_cap);
-        let availability = if max_sets == 0 {
-            CraftingAssistAvailability::MissingIngredients
-        } else {
-            CraftingAssistAvailability::Ready { max_sets }
-        };
-        CraftingAssistEvaluation {
-            availability,
-            missing_slots,
-        }
+    if let Some(mapping) = match_same_recipe_crafting_grid(recipe, grid) {
+        let top_up_reqs: Vec<(usize, ItemId, ItemSlot)> = mapping
+            .into_iter()
+            .filter_map(|(display_idx, gx, gy)| {
+                recipe.inputs[display_idx].map(|req_id| (display_idx, req_id, grid.get(gx, gy)))
+            })
+            .collect();
+        evaluate_top_up_slots(&top_up_reqs, inventory, registry)
     } else {
-        let mut pool: HashMap<ItemId, u32> = HashMap::new();
-        add_slot_counts_by_id(&inventory.slots, &mut pool);
-        add_slot_counts_by_id(&grid.slots, &mut pool);
-        let orig_pool = pool.clone();
-
-        let mut needed_per_id: HashMap<ItemId, u32> = HashMap::new();
-        let mut stack_cap = u16::MAX;
-        let mut any_req = false;
-
-        for (idx, item) in recipe.inputs.iter().enumerate() {
-            let Some(req_id) = *item else {
-                continue;
-            };
-            any_req = true;
-            *needed_per_id.entry(req_id).or_insert(0) += 1;
-            stack_cap = stack_cap.min(registry.max_stack_size(req_id));
-
-            match pool.get_mut(&req_id) {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
-                }
-                _ => {
-                    missing_slots[idx] = true;
-                }
-            }
-        }
-
-        if !any_req || missing_slots.iter().any(|&m| m) || stack_cap == 0 {
-            return CraftingAssistEvaluation {
-                availability: CraftingAssistAvailability::MissingIngredients,
-                missing_slots,
-            };
-        }
-
-        let mut supply_cap = u16::MAX;
-        for (req_id, needed) in needed_per_id {
-            let total = orig_pool.get(&req_id).copied().unwrap_or(0);
-            let sets = (total / needed).min(u16::MAX as u32) as u16;
-            supply_cap = supply_cap.min(sets);
-        }
-
-        let max_sets = stack_cap.min(supply_cap);
-        let availability = if max_sets == 0 {
-            CraftingAssistAvailability::MissingIngredients
-        } else {
-            CraftingAssistAvailability::Ready { max_sets }
-        };
-        CraftingAssistEvaluation {
-            availability,
-            missing_slots,
-        }
+        evaluate_replace_slots(&reqs, &grid.slots, inventory, registry)
     }
 }
 
@@ -483,121 +564,25 @@ fn evaluate_cooking_pot_assist(
     inventory: &Inventory,
     registry: &ItemRegistry,
 ) -> CraftingAssistEvaluation {
-    let mut missing_slots = [false; 9];
     let reqs = cooking_pot_display_requirements(recipe);
     if reqs.is_empty() {
         return CraftingAssistEvaluation {
             availability: CraftingAssistAvailability::Hidden,
-            missing_slots,
+            missing_slots: [false; 9],
         };
     }
 
     if let Some(assigned_slots) = match_same_recipe_cooking_pot(&reqs, pot_ingredients) {
-        let mut inv_pool: HashMap<SlotMatchKey, u32> = HashMap::new();
-        for slot in &inventory.slots {
-            if !slot.is_empty() {
-                *inv_pool.entry(SlotMatchKey::from_slot(slot)).or_insert(0) += slot.count as u32;
-            }
-        }
-        let orig_pool = inv_pool.clone();
-
-        let mut needed_per_key: HashMap<SlotMatchKey, u32> = HashMap::new();
-        let mut headroom_cap = u16::MAX;
-
-        for (&(display_idx, req_id), &pot_slot_idx) in reqs.iter().zip(assigned_slots.iter()) {
-            let existing = pot_ingredients[pot_slot_idx];
-            let max_stack = registry.max_stack_size(req_id);
-            let slot_headroom = max_stack.saturating_sub(existing.count);
-            headroom_cap = headroom_cap.min(slot_headroom);
-
-            let key = SlotMatchKey::from_slot(&existing);
-            *needed_per_key.entry(key).or_insert(0) += 1;
-
-            if slot_headroom == 0 {
-                continue;
-            }
-
-            match inv_pool.get_mut(&key) {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
-                }
-                _ => {
-                    missing_slots[display_idx] = true;
-                }
-            }
-        }
-
-        if missing_slots.iter().any(|&m| m) || headroom_cap == 0 {
-            return CraftingAssistEvaluation {
-                availability: CraftingAssistAvailability::MissingIngredients,
-                missing_slots,
-            };
-        }
-
-        let mut supply_cap = u16::MAX;
-        for (key, needed) in needed_per_key {
-            let total = orig_pool.get(&key).copied().unwrap_or(0);
-            let sets = (total / needed).min(u16::MAX as u32) as u16;
-            supply_cap = supply_cap.min(sets);
-        }
-
-        let max_sets = headroom_cap.min(supply_cap);
-        let availability = if max_sets == 0 {
-            CraftingAssistAvailability::MissingIngredients
-        } else {
-            CraftingAssistAvailability::Ready { max_sets }
-        };
-        CraftingAssistEvaluation {
-            availability,
-            missing_slots,
-        }
+        let top_up_reqs: Vec<(usize, ItemId, ItemSlot)> = reqs
+            .iter()
+            .zip(assigned_slots.iter())
+            .map(|(&(display_idx, req_id), &pot_slot_idx)| {
+                (display_idx, req_id, pot_ingredients[pot_slot_idx])
+            })
+            .collect();
+        evaluate_top_up_slots(&top_up_reqs, inventory, registry)
     } else {
-        let mut pool: HashMap<ItemId, u32> = HashMap::new();
-        add_slot_counts_by_id(&inventory.slots, &mut pool);
-        add_slot_counts_by_id(pot_ingredients, &mut pool);
-        let orig_pool = pool.clone();
-
-        let mut needed_per_id: HashMap<ItemId, u32> = HashMap::new();
-        let mut stack_cap = u16::MAX;
-
-        for &(display_idx, req_id) in &reqs {
-            *needed_per_id.entry(req_id).or_insert(0) += 1;
-            stack_cap = stack_cap.min(registry.max_stack_size(req_id));
-
-            match pool.get_mut(&req_id) {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
-                }
-                _ => {
-                    missing_slots[display_idx] = true;
-                }
-            }
-        }
-
-        if missing_slots.iter().any(|&m| m) || stack_cap == 0 {
-            return CraftingAssistEvaluation {
-                availability: CraftingAssistAvailability::MissingIngredients,
-                missing_slots,
-            };
-        }
-
-        let mut supply_cap = u16::MAX;
-        for (req_id, needed) in needed_per_id {
-            let total = orig_pool.get(&req_id).copied().unwrap_or(0);
-            let sets = (total / needed).min(u16::MAX as u32) as u16;
-            supply_cap = supply_cap.min(sets);
-        }
-
-        let max_sets = stack_cap.min(supply_cap);
-        let availability = if max_sets == 0 {
-            CraftingAssistAvailability::MissingIngredients
-        } else {
-            CraftingAssistAvailability::Ready { max_sets }
-        };
-        CraftingAssistEvaluation {
-            availability,
-            missing_slots,
-        }
+        evaluate_replace_slots(&reqs, pot_ingredients, inventory, registry)
     }
 }
 
@@ -605,9 +590,8 @@ fn evaluate_cooking_pot_assist(
 /// and per-slot missing-ingredient highlights.
 pub fn evaluate_assist(
     recipe: &DisplayRecipe,
-    station: RecipeBrowserStation,
+    station: AssistStationRef<'_>,
     inventory: &Inventory,
-    target: StationTargetRef<'_>,
     registry: &ItemRegistry,
 ) -> CraftingAssistEvaluation {
     if let Err(unavail) = check_station_compatibility(station, recipe.category) {
@@ -618,42 +602,15 @@ pub fn evaluate_assist(
     }
 
     match station {
-        RecipeBrowserStation::None => CraftingAssistEvaluation {
+        AssistStationRef::None => CraftingAssistEvaluation {
             availability: CraftingAssistAvailability::Hidden,
             missing_slots: [false; 9],
         },
-        RecipeBrowserStation::Crafting2x2 => {
-            let default_grid;
-            let grid = match target {
-                StationTargetRef::CraftingGrid(g) => g,
-                _ => {
-                    default_grid = CraftingGrid::new_2x2();
-                    &default_grid
-                }
-            };
+        AssistStationRef::Crafting2x2(grid) | AssistStationRef::Crafting3x3(grid) => {
             evaluate_crafting_grid_assist(recipe, grid, inventory, registry)
         }
-        RecipeBrowserStation::Crafting3x3 => {
-            let default_grid;
-            let grid = match target {
-                StationTargetRef::CraftingGrid(g) => g,
-                _ => {
-                    default_grid = CraftingGrid::new_3x3();
-                    &default_grid
-                }
-            };
-            evaluate_crafting_grid_assist(recipe, grid, inventory, registry)
-        }
-        RecipeBrowserStation::CookingPot => {
-            let empty_pot;
-            let ingredients = match target {
-                StationTargetRef::CookingPot(pot) => &pot.ingredients,
-                _ => {
-                    empty_pot = CookingPotState::new();
-                    &empty_pot.ingredients
-                }
-            };
-            evaluate_cooking_pot_assist(recipe, ingredients, inventory, registry)
+        AssistStationRef::CookingPot(pot) => {
+            evaluate_cooking_pot_assist(recipe, &pot.ingredients, inventory, registry)
         }
     }
 }
@@ -664,9 +621,8 @@ pub fn evaluate_assist(
 /// 3. Else variant index `0`.
 pub fn pick_initial_recipe_index(
     recipes: &[DisplayRecipe],
-    station: RecipeBrowserStation,
+    station: AssistStationRef<'_>,
     inventory: &Inventory,
-    target: StationTargetRef<'_>,
     registry: &ItemRegistry,
 ) -> usize {
     if recipes.is_empty() {
@@ -675,10 +631,11 @@ pub fn pick_initial_recipe_index(
 
     let mut first_compatible: Option<usize> = None;
     for (idx, recipe) in recipes.iter().enumerate() {
-        let eval = evaluate_assist(recipe, station, inventory, target, registry);
+        let eval = evaluate_assist(recipe, station, inventory, registry);
         match eval.availability {
             CraftingAssistAvailability::Ready { .. } => return idx,
-            CraftingAssistAvailability::MissingIngredients => {
+            CraftingAssistAvailability::MissingIngredients
+            | CraftingAssistAvailability::TargetFull => {
                 if first_compatible.is_none() {
                     first_compatible = Some(idx);
                 }
@@ -735,9 +692,19 @@ fn pull_items_into_slot(
     amount == 0
 }
 
+fn availability_to_error(availability: CraftingAssistAvailability) -> Option<TransferError> {
+    match availability {
+        CraftingAssistAvailability::Ready { .. } => None,
+        CraftingAssistAvailability::Hidden => Some(TransferError::Hidden),
+        CraftingAssistAvailability::WrongStation(req) => Some(TransferError::WrongStation(req)),
+        CraftingAssistAvailability::MissingIngredients => Some(TransferError::MissingIngredients),
+        CraftingAssistAvailability::TargetFull => Some(TransferError::TargetFull),
+    }
+}
+
 /// Transactionally transfers `recipe` ingredients from `inventory` into `grid` (1 set or max sets).
-/// Returns conflicting grid items to `inventory` first; aborts cleanly without mutating anything
-/// if the inventory cannot hold returned items.
+/// Evaluates readiness before returning conflicting grid items so missing-ingredient states never
+/// report `InventoryFull`; aborts cleanly without mutation if returning items exceeds capacity.
 pub fn transfer_to_crafting_grid(
     recipe: &DisplayRecipe,
     inventory: &mut Inventory,
@@ -746,53 +713,55 @@ pub fn transfer_to_crafting_grid(
     max_fill: bool,
 ) -> Result<TransferOutcome, TransferError> {
     let station = if grid.width >= 3 && grid.height >= 3 {
-        RecipeBrowserStation::Crafting3x3
+        AssistStationRef::Crafting3x3(grid)
     } else {
-        RecipeBrowserStation::Crafting2x2
+        AssistStationRef::Crafting2x2(grid)
     };
     if let Err(unavail) = check_station_compatibility(station, recipe.category) {
-        return Err(match unavail {
-            CraftingAssistAvailability::WrongStation(msg) => TransferError::WrongStation(msg),
-            _ => TransferError::Hidden,
-        });
+        return Err(availability_to_error(unavail).unwrap_or(TransferError::Hidden));
     }
+
+    // Check readiness BEFORE clearing conflicting items so missing/full recipes never misreport InventoryFull.
+    let initial_eval = evaluate_crafting_grid_assist(recipe, grid, inventory, registry);
+    let max_sets = match initial_eval.availability {
+        CraftingAssistAvailability::Ready { max_sets } => max_sets,
+        other => return Err(availability_to_error(other).unwrap_or(TransferError::Hidden)),
+    };
 
     let mut inv_clone = inventory.clone();
     let mut grid_clone = grid.clone();
 
-    let same_recipe = is_same_recipe_crafting_grid(recipe, &grid_clone);
+    let same_mapping = match_same_recipe_crafting_grid(recipe, &grid_clone);
     let mut replaced_existing = false;
 
-    if !same_recipe && !grid_clone.is_empty() {
+    if same_mapping.is_none() && !grid_clone.is_empty() {
         replaced_existing = true;
         for slot in grid_clone.slots.drain(..) {
-            if !slot.is_empty() {
-                if inv_clone.add_item(slot, registry).is_some() {
-                    return Err(TransferError::InventoryFull);
-                }
+            if !slot.is_empty() && inv_clone.add_item(slot, registry).is_some() {
+                return Err(TransferError::InventoryFull);
             }
         }
         grid_clone.slots = vec![ItemSlot::EMPTY; grid_clone.width * grid_clone.height];
     }
 
-    let eval = evaluate_crafting_grid_assist(recipe, &grid_clone, &inv_clone, registry);
-    let max_sets = match eval.availability {
-        CraftingAssistAvailability::Ready { max_sets } => max_sets,
-        CraftingAssistAvailability::WrongStation(msg) => return Err(TransferError::WrongStation(msg)),
-        CraftingAssistAvailability::Hidden => return Err(TransferError::Hidden),
-        CraftingAssistAvailability::MissingIngredients => {
-            return Err(TransferError::MissingIngredients)
-        }
+    let sets = if max_fill { max_sets } else { 1 };
+    let target_cells: Vec<(ItemId, usize, usize)> = if let Some(mapping) = same_mapping {
+        mapping
+            .into_iter()
+            .filter_map(|(display_idx, gx, gy)| {
+                recipe.inputs[display_idx].map(|req_id| (req_id, gx, gy))
+            })
+            .collect()
+    } else {
+        recipe
+            .inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| item.map(|req_id| (req_id, idx % 3, idx / 3)))
+            .collect()
     };
 
-    let sets = if max_fill { max_sets } else { 1 };
-
-    for (idx, item) in recipe.inputs.iter().enumerate() {
-        let Some(req_id) = *item else {
-            continue;
-        };
-        let gx = idx % 3;
-        let gy = idx / 3;
+    for (req_id, gx, gy) in target_cells {
         let mut cell = grid_clone.get(gx, gy);
         if !pull_items_into_slot(&mut inv_clone, req_id, sets, &mut cell, registry) {
             return Err(TransferError::MissingIngredients);
@@ -819,18 +788,22 @@ pub fn transfer_to_cooking_pot(
     max_fill: bool,
 ) -> Result<TransferOutcome, TransferError> {
     if let Err(unavail) =
-        check_station_compatibility(RecipeBrowserStation::CookingPot, recipe.category)
+        check_station_compatibility(AssistStationRef::CookingPot(pot), recipe.category)
     {
-        return Err(match unavail {
-            CraftingAssistAvailability::WrongStation(msg) => TransferError::WrongStation(msg),
-            _ => TransferError::Hidden,
-        });
+        return Err(availability_to_error(unavail).unwrap_or(TransferError::Hidden));
     }
 
     let reqs = cooking_pot_display_requirements(recipe);
     if reqs.is_empty() {
         return Err(TransferError::Hidden);
     }
+
+    // Check readiness BEFORE clearing conflicting pot items.
+    let initial_eval = evaluate_cooking_pot_assist(recipe, &pot.ingredients, inventory, registry);
+    let max_sets = match initial_eval.availability {
+        CraftingAssistAvailability::Ready { max_sets } => max_sets,
+        other => return Err(availability_to_error(other).unwrap_or(TransferError::Hidden)),
+    };
 
     let mut inv_clone = inventory.clone();
     let mut pot_clone = pot.clone();
@@ -851,18 +824,10 @@ pub fn transfer_to_cooking_pot(
         pot_clone.cook_progress = 0.0;
     }
 
-    let eval = evaluate_cooking_pot_assist(recipe, &pot_clone.ingredients, &inv_clone, registry);
-    let max_sets = match eval.availability {
-        CraftingAssistAvailability::Ready { max_sets } => max_sets,
-        CraftingAssistAvailability::WrongStation(msg) => return Err(TransferError::WrongStation(msg)),
-        CraftingAssistAvailability::Hidden => return Err(TransferError::Hidden),
-        CraftingAssistAvailability::MissingIngredients => {
-            return Err(TransferError::MissingIngredients)
-        }
-    };
-
     let sets = if max_fill { max_sets } else { 1 };
-    let target_indices = assigned_slots.take().unwrap_or_else(|| (0..reqs.len()).collect());
+    let target_indices = assigned_slots
+        .take()
+        .unwrap_or_else(|| (0..reqs.len()).collect());
 
     for (&(_, req_id), pot_slot_idx) in reqs.iter().zip(target_indices) {
         if !pull_items_into_slot(
@@ -914,9 +879,8 @@ mod tests {
 
         let eval = evaluate_assist(
             &recipe,
-            RecipeBrowserStation::Crafting3x3,
+            AssistStationRef::Crafting3x3(&grid),
             &inv,
-            StationTargetRef::CraftingGrid(&grid),
             &reg,
         );
         assert_eq!(
@@ -978,14 +942,13 @@ mod tests {
             .unwrap();
         let eval_3x3 = evaluate_assist(
             &pick_recipe,
-            RecipeBrowserStation::Crafting2x2,
+            AssistStationRef::Crafting2x2(&grid_2x2),
             &inv,
-            StationTargetRef::CraftingGrid(&grid_2x2),
             &reg,
         );
         assert_eq!(
             eval_3x3.availability,
-            CraftingAssistAvailability::WrongStation("Needs Crafting Table")
+            CraftingAssistAvailability::WrongStation(RequiredStation::CraftingTable)
         );
     }
 
@@ -1096,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn test_missing_ingredients_flags_exact_shortage_slots() {
+    fn test_missing_ingredients_flags_exact_shortage_slots_and_beats_inventory_full() {
         let reg = ItemRegistry::new();
         let cm = CraftingManager::new();
         let recipe = cm
@@ -1110,9 +1073,8 @@ mod tests {
         let mut grid = CraftingGrid::new_3x3();
         let eval = evaluate_assist(
             &recipe,
-            RecipeBrowserStation::Crafting3x3,
+            AssistStationRef::Crafting3x3(&grid),
             &inv,
-            StationTargetRef::CraftingGrid(&grid),
             &reg,
         );
         assert_eq!(
@@ -1129,6 +1091,42 @@ mod tests {
             transfer_to_crafting_grid(&recipe, &mut inv, &mut grid, &reg, false).unwrap_err();
         assert_eq!(err, TransferError::MissingIngredients);
         assert!(grid.is_empty());
+
+        // Missing ingredients + full inventory + conflicting item returns MissingIngredients (not InventoryFull)
+        let mut full_missing_inv = Inventory::new(36);
+        for slot in &mut full_missing_inv.slots {
+            *slot = ItemSlot::new(ItemId::DIRT, 64);
+        }
+        grid.set(0, 0, ItemSlot::new(ItemId::STONE, 4));
+        let inv_snap = full_missing_inv.clone();
+        let grid_snap = grid.clone();
+        let err_missing = transfer_to_crafting_grid(
+            &recipe,
+            &mut full_missing_inv,
+            &mut grid,
+            &reg,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_missing, TransferError::MissingIngredients);
+        assert_eq!(full_missing_inv, inv_snap);
+        assert_eq!(grid, grid_snap);
+
+        // Same readiness-first guard in Cooking Pot
+        let soup_recipe = cm
+            .get_recipes_for_output(ItemId::TOMATO_SOUP)
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut pot = CookingPotState::new();
+        pot.ingredients[0] = ItemSlot::new(ItemId::POTATO, 2);
+        let pot_snap = pot.clone();
+        let pot_err =
+            transfer_to_cooking_pot(&soup_recipe, &mut full_missing_inv, &mut pot, &reg, false)
+                .unwrap_err();
+        assert_eq!(pot_err, TransferError::MissingIngredients);
+        assert_eq!(full_missing_inv, inv_snap);
+        assert_eq!(pot, pot_snap);
     }
 
     #[test]
@@ -1156,6 +1154,112 @@ mod tests {
     }
 
     #[test]
+    fn test_shifted_shaped_and_reordered_shapeless_top_up() {
+        let reg = ItemRegistry::new();
+        let cm = CraftingManager::new();
+
+        // 1. Shifted shaped recipe: Torch placed in column 2 (cells (2,1) Coal and (2,2) Stick)
+        let torch_recipe = cm
+            .get_recipes_for_output(ItemId::TORCH)
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!torch_recipe.is_shapeless);
+        let mut grid_3x3 = CraftingGrid::new_3x3();
+        grid_3x3.set(2, 1, ItemSlot::new(ItemId::COAL, 2));
+        grid_3x3.set(2, 2, ItemSlot::new(ItemId::STICK, 2));
+        let mut inv = inv_with(&[(ItemId::COAL, 3), (ItemId::STICK, 3)]);
+
+        let out =
+            transfer_to_crafting_grid(&torch_recipe, &mut inv, &mut grid_3x3, &reg, true).unwrap();
+        assert_eq!(out.sets_transferred, 3);
+        assert!(!out.replaced_existing);
+        // Original shifted positions were topped up in place cleanly
+        assert_eq!(grid_3x3.get(2, 1), ItemSlot::new(ItemId::COAL, 5));
+        assert_eq!(grid_3x3.get(2, 2), ItemSlot::new(ItemId::STICK, 5));
+        assert!(grid_3x3.get(0, 0).is_empty());
+        assert!(grid_3x3.get(0, 1).is_empty());
+
+        // 2. Reordered shapeless recipe on 3x3: Planks->Stick or 2-item Dye->Wool?
+        // Use Yellow+Red->Orange Dye or Compost placed in alternate cells of 3x3 grid
+        let compost_recipe = cm
+            .get_recipes_for_output(ItemId::COMPOST)
+            .into_iter()
+            .find(|r| r.inputs.iter().flatten().any(|&id| id == ItemId::WHEAT_SEEDS))
+            .unwrap();
+        assert!(compost_recipe.is_shapeless);
+        let mut grid_reordered = CraftingGrid::new_3x3();
+        grid_reordered.set(2, 0, ItemSlot::new(ItemId::WHEAT_SEEDS, 1));
+        grid_reordered.set(0, 2, ItemSlot::new(ItemId::WHEAT_SEEDS, 1));
+        grid_reordered.set(2, 2, ItemSlot::new(ItemId::WHEAT_SEEDS, 1));
+        grid_reordered.set(1, 2, ItemSlot::new(ItemId::WHEAT_SEEDS, 1));
+        let mut seed_inv = inv_with(&[(ItemId::WHEAT_SEEDS, 8)]);
+        let out_compost = transfer_to_crafting_grid(
+            &compost_recipe,
+            &mut seed_inv,
+            &mut grid_reordered,
+            &reg,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out_compost.sets_transferred, 2);
+        assert!(!out_compost.replaced_existing);
+        assert_eq!(grid_reordered.get(2, 0), ItemSlot::new(ItemId::WHEAT_SEEDS, 3));
+        assert_eq!(grid_reordered.get(0, 2), ItemSlot::new(ItemId::WHEAT_SEEDS, 3));
+        assert_eq!(grid_reordered.get(2, 2), ItemSlot::new(ItemId::WHEAT_SEEDS, 3));
+        assert_eq!(grid_reordered.get(1, 2), ItemSlot::new(ItemId::WHEAT_SEEDS, 3));
+        assert!(grid_reordered.get(0, 0).is_empty());
+    }
+
+    #[test]
+    fn test_target_full_distinct_from_missing_ingredients() {
+        let reg = ItemRegistry::new();
+        let cm = CraftingManager::new();
+
+        // 1. Cooking Pot Sweet Cake already loaded (Milk Bucket max_stack=1) -> TargetFull even with extra inventory items
+        let cake_recipe = cm
+            .get_recipes_for_output(ItemId::SWEET_CAKE)
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut pot = CookingPotState::new();
+        pot.ingredients = [
+            ItemSlot::new(ItemId::MILK_BUCKET, 1),
+            ItemSlot::new(ItemId::EGG, 1),
+            ItemSlot::new(ItemId::SUGAR, 1),
+            ItemSlot::new(ItemId::WHEAT, 1),
+        ];
+        let mut inv = inv_with(&[
+            (ItemId::MILK_BUCKET, 1),
+            (ItemId::EGG, 5),
+            (ItemId::SUGAR, 5),
+            (ItemId::WHEAT, 5),
+        ]);
+        let eval_pot = evaluate_assist(&cake_recipe, AssistStationRef::CookingPot(&pot), &inv, &reg);
+        assert_eq!(eval_pot.availability, CraftingAssistAvailability::TargetFull);
+        assert_eq!(eval_pot.missing_slots, [false; 9]);
+        let err_pot = transfer_to_cooking_pot(&cake_recipe, &mut inv, &mut pot, &reg, false).unwrap_err();
+        assert_eq!(err_pot, TransferError::TargetFull);
+
+        // 2. Crafting Grid Torch already at 64 stack -> TargetFull with no red highlights
+        let torch_recipe = cm
+            .get_recipes_for_output(ItemId::TORCH)
+            .into_iter()
+            .next()
+            .unwrap();
+        let mut grid = CraftingGrid::new_3x3();
+        grid.set(0, 0, ItemSlot::new(ItemId::COAL, 64));
+        grid.set(0, 1, ItemSlot::new(ItemId::STICK, 64));
+        let eval_grid =
+            evaluate_assist(&torch_recipe, AssistStationRef::Crafting3x3(&grid), &inv, &reg);
+        assert_eq!(eval_grid.availability, CraftingAssistAvailability::TargetFull);
+        assert_eq!(eval_grid.missing_slots, [false; 9]);
+        let err_grid =
+            transfer_to_crafting_grid(&torch_recipe, &mut inv, &mut grid, &reg, true).unwrap_err();
+        assert_eq!(err_grid, TransferError::TargetFull);
+    }
+
+    #[test]
     fn test_smart_variant_selection_station_matrix_and_modal_history() {
         let reg = ItemRegistry::new();
         let cm = CraftingManager::new();
@@ -1166,9 +1270,8 @@ mod tests {
         let grid_3x3 = CraftingGrid::new_3x3();
         let chosen = pick_initial_recipe_index(
             &chest_recipes,
-            RecipeBrowserStation::Crafting3x3,
+            AssistStationRef::Crafting3x3(&grid_3x3),
             &birch_inv,
-            StationTargetRef::CraftingGrid(&grid_3x3),
             &reg,
         );
         assert!(chest_recipes[chosen]
@@ -1187,9 +1290,8 @@ mod tests {
         let pot = CookingPotState::new();
         let chosen_stew = pick_initial_recipe_index(
             &stew_recipes,
-            RecipeBrowserStation::CookingPot,
+            AssistStationRef::CookingPot(&pot),
             &stew_inv,
-            StationTargetRef::CookingPot(&pot),
             &reg,
         );
         assert_eq!(stew_recipes[chosen_stew].name, "Salmon Stew");
@@ -1203,24 +1305,22 @@ mod tests {
         assert_eq!(
             evaluate_assist(
                 &soup_recipe,
-                RecipeBrowserStation::Crafting3x3,
+                AssistStationRef::Crafting3x3(&grid_3x3),
                 &stew_inv,
-                StationTargetRef::CraftingGrid(&grid_3x3),
                 &reg,
             )
             .availability,
-            CraftingAssistAvailability::WrongStation("Needs Cooking Pot")
+            CraftingAssistAvailability::WrongStation(RequiredStation::CookingPot)
         );
         assert_eq!(
             evaluate_assist(
                 &chest_recipes[0],
-                RecipeBrowserStation::CookingPot,
+                AssistStationRef::CookingPot(&pot),
                 &stew_inv,
-                StationTargetRef::CookingPot(&pot),
                 &reg,
             )
             .availability,
-            CraftingAssistAvailability::WrongStation("Needs Crafting Table")
+            CraftingAssistAvailability::WrongStation(RequiredStation::CraftingTable)
         );
         let plank_recipe = cm
             .get_recipes_for_output(ItemId::PLANKS)
@@ -1230,13 +1330,12 @@ mod tests {
         assert_eq!(
             evaluate_assist(
                 &plank_recipe,
-                RecipeBrowserStation::CookingPot,
+                AssistStationRef::CookingPot(&pot),
                 &stew_inv,
-                StationTargetRef::CookingPot(&pot),
                 &reg,
             )
             .availability,
-            CraftingAssistAvailability::WrongStation("Needs Crafting Grid")
+            CraftingAssistAvailability::WrongStation(RequiredStation::CraftingGrid)
         );
         let ingot_recipe = cm
             .get_recipes_for_output(ItemId::IRON_INGOT)
@@ -1246,30 +1345,32 @@ mod tests {
         assert_eq!(
             evaluate_assist(
                 &ingot_recipe,
-                RecipeBrowserStation::Crafting3x3,
+                AssistStationRef::Crafting3x3(&grid_3x3),
                 &stew_inv,
-                StationTargetRef::CraftingGrid(&grid_3x3),
                 &reg,
             )
             .availability,
             CraftingAssistAvailability::Hidden
         );
         assert_eq!(
-            evaluate_assist(
-                &chest_recipes[0],
-                RecipeBrowserStation::None,
-                &birch_inv,
-                StationTargetRef::None,
-                &reg,
-            )
-            .availability,
+            evaluate_assist(&chest_recipes[0], AssistStationRef::None, &birch_inv, &reg)
+                .availability,
             CraftingAssistAvailability::Hidden
         );
 
-        // 4. Drill-down < Back history stack
+        // 4. Drill-down < Back history stack & manual variant cycling (< / >)
         let mut modal = RecipeModalState::new();
         modal.open_root(ItemId::SOLAR_PANEL, false, 0);
         assert!(!modal.can_go_back());
+        modal.set_status("Transient warning");
+        modal.cycle_prev(3);
+        assert_eq!(modal.current.unwrap().recipe_index, 2);
+        assert!(modal.status_message.is_none());
+        modal.cycle_next(3);
+        assert_eq!(modal.current.unwrap().recipe_index, 0);
+        modal.cycle_next(3);
+        assert_eq!(modal.current.unwrap().recipe_index, 1);
+
         modal.push_drilldown(ItemId::POWER_CORE, false, 0);
         assert!(modal.can_go_back());
         modal.push_drilldown(ItemId::COPPER_WIRE, false, 0);

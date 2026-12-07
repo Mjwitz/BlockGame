@@ -3996,4 +3996,21 @@ mod tests {
         assert!(food_only.contains(&ItemId::COOKING_POT));
         assert!(food_only.contains(&ItemId::BREAD));
     }
+
+    #[test]
+    fn test_numeric_item_ids_stable() {
+        assert_eq!(ItemId::EMPTY.0, 0);
+        assert_eq!(ItemId::STONE.0, 1);
+        assert_eq!(ItemId::DIRT.0, 2);
+        assert_eq!(ItemId::GRASS.0, 3);
+        assert_eq!(ItemId::WOODEN_PICKAXE.0, 12);
+        assert_eq!(ItemId::CRAFTING_TABLE.0, 14);
+        assert_eq!(ItemId::CHEST.0, 54);
+        assert_eq!(ItemId::FURNACE.0, 55);
+        assert_eq!(ItemId::SEA_LANTERN.0, 90);
+        assert_eq!(ItemId::COPPER_WIRE.0, 200);
+        assert_eq!(ItemId::LEATHER_BACKPACK.0, 220);
+        assert_eq!(ItemId::COOKING_POT.0, 265);
+        assert_eq!(ItemId::MOSSY_DEEPSTONE_COBBLESTONE.0, 279);
+    }
 }

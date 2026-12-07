@@ -1830,7 +1830,7 @@ pub async fn render_world_to_image(
         let all_catalog = item_registry.catalog_items(blockgame_core::ItemCategory::All, "");
 
         let empty_jei_search = blockgame_core::TextInputState::new(64);
-        let jei_params = blockgame_render::ui::JeiParams {
+        let jei_params = blockgame_render::ui::RecipeBrowserParams {
             catalog_items: &all_catalog,
             page: 0,
             total_pages: 1,
@@ -1858,6 +1858,7 @@ pub async fn render_world_to_image(
                 blockgame_core::item::ItemId::DIAMOND_PICKAXE,
                 1,
             ),
+            is_shapeless: false,
         };
 
         let modal_params = blockgame_render::ui::RecipeModalParams {
@@ -2111,7 +2112,7 @@ pub async fn render_world_to_image(
 
         let catalog = item_registry.catalog_items(blockgame_core::ItemCategory::All, "");
         let empty_jei_search = blockgame_core::TextInputState::new(64);
-        let jei_params = blockgame_render::ui::JeiParams {
+        let jei_params = blockgame_render::ui::RecipeBrowserParams {
             catalog_items: &catalog,
             page: 0,
             total_pages: ((catalog.len() + 47) / 48).max(1),

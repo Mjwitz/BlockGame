@@ -416,27 +416,12 @@ pub struct DisplayRecipe {
     pub category: RecipeCategory,
     pub inputs: [Option<ItemId>; 9],
     pub output: ItemSlot,
+    pub is_shapeless: bool,
 }
 
 impl DisplayRecipe {
     /// Display grid indices forming the top-left 2x2 quadrant of the 3x3 display layout.
     pub const TOP_LEFT_2X2: [usize; 4] = [0, 1, 3, 4];
-
-    /// Extracts the ordered non-empty ingredient `ItemId`s for a Cooking Pot display recipe.
-    pub fn cooking_pot_inputs(&self) -> Vec<ItemId> {
-        let mut out = Vec::with_capacity(4);
-        for &idx in &Self::TOP_LEFT_2X2 {
-            if let Some(id) = self.inputs[idx] {
-                out.push(id);
-            }
-        }
-        if out.is_empty() {
-            for id in self.inputs.iter().flatten().copied().take(4) {
-                out.push(id);
-            }
-        }
-        out
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -508,6 +493,7 @@ impl Recipe {
                     category,
                     inputs: grid,
                     output: *output,
+                    is_shapeless: true,
                 }
             }
             Recipe::Shaped {
@@ -535,6 +521,7 @@ impl Recipe {
                     category,
                     inputs: grid,
                     output: *output,
+                    is_shapeless: false,
                 }
             }
             Recipe::Smelting {
@@ -549,6 +536,7 @@ impl Recipe {
                     category: RecipeCategory::Smelting,
                     inputs: grid,
                     output: *output,
+                    is_shapeless: false,
                 }
             }
             Recipe::CookingPot {
@@ -565,6 +553,7 @@ impl Recipe {
                     category: RecipeCategory::CookingPot,
                     inputs: grid,
                     output: *output,
+                    is_shapeless: false,
                 }
             }
         }

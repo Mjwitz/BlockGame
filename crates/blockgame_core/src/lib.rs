@@ -107,8 +107,8 @@ pub use power::{
 pub use raycast::{raycast_voxel, RaycastHit};
 pub use recipe_browser::{
     evaluate_assist, pick_initial_recipe_index, transfer_to_cooking_pot, transfer_to_crafting_grid,
-    CraftingAssistAvailability, CraftingAssistEvaluation, RecipeBrowserStation, RecipeModalEntry,
-    RecipeModalState, StationTargetRef, TransferError, TransferOutcome,
+    AssistStationRef, CraftingAssistAvailability, CraftingAssistEvaluation, RecipeModalEntry,
+    RecipeModalState, RequiredStation, TransferError, TransferOutcome,
 };
 pub use save::{
     delete_player_data, delete_saved_world, list_saved_players, list_saved_worlds, load_player_data,
