@@ -128,6 +128,24 @@ pub enum ChatSegment<'a> {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum WrappedChatRun {
+    Text {
+        text: String,
+        color: [f32; 4],
+    },
+    Button {
+        label: String,
+        command: String,
+        color: [f32; 4],
+        hover_color: [f32; 4],
+    },
+    Link {
+        label: String,
+        url: String,
+    },
+}
+
 pub struct UiMesh {
     pub vertices: Vec<UiVertex>,
     pub indices: Vec<u32>,
@@ -330,7 +348,7 @@ pub struct JeiParams<'a> {
     pub catalog_items: &'a [ItemId],
     pub page: usize,
     pub total_pages: usize,
-    pub search_query: &'a str,
+    pub search_query: &'a blockgame_core::TextInputState,
     pub search_focused: bool,
 }
 
@@ -5643,7 +5661,7 @@ impl UiBuilder {
         screen_h: f32,
         info: &blockgame_core::storage::StorageNetworkInfo,
         items: &[blockgame_core::storage::AggregatedStorageItem],
-        search_text: &str,
+        search_text: &blockgame_core::TextInputState,
         search_focused: bool,
         sort_mode: blockgame_core::storage::StorageSortMode,
         page: usize,
@@ -5696,17 +5714,21 @@ impl UiBuilder {
         let search_w = 210.0;
         let search_col = if search_focused { [0.16, 0.28, 0.36, 0.98] } else { [0.12, 0.16, 0.22, 0.95] };
         mesh.add_quad(start_x, ctrl_y, search_w, 20.0, white_uv, search_col);
-        let search_display = if search_text.is_empty() {
-            if search_focused { "|" } else { "Search items..." }
-        } else {
-            search_text
-        };
-        let search_txt_col = if search_text.is_empty() && !search_focused {
-            [0.55, 0.60, 0.68, 1.0]
-        } else {
-            [0.95, 0.98, 1.0, 1.0]
-        };
-        Self::draw_string(mesh, start_x + 6.0, ctrl_y + 5.0, search_display, 6.5, 8.5, 1.0, search_txt_col);
+        Self::draw_text_input_contents(
+            mesh,
+            start_x + 6.0,
+            ctrl_y + 5.0,
+            search_w - 12.0,
+            6.5,
+            8.5,
+            1.0,
+            search_text,
+            search_focused,
+            Some("Search items..."),
+            "",
+            [0.95, 0.98, 1.0, 1.0],
+            [0.55, 0.60, 0.68, 1.0],
+        );
 
         let sort_x = start_x + search_w + 8.0;
         let sort_w = 104.0;
@@ -5959,34 +5981,21 @@ impl UiBuilder {
             [0.08, 0.08, 0.10, 0.96],
         );
 
-        if params.search_query.is_empty() && !params.search_focused {
-            Self::draw_string(
-                mesh,
-                start_x + 6.0,
-                search_y + 6.0,
-                "Search...",
-                8.0,
-                12.0,
-                0.0,
-                [0.55, 0.55, 0.60, 1.0],
-            );
-        } else {
-            let display_query = if params.search_focused {
-                format!("{}_", params.search_query)
-            } else {
-                params.search_query.to_string()
-            };
-            Self::draw_string(
-                mesh,
-                start_x + 6.0,
-                search_y + 6.0,
-                &display_query,
-                8.0,
-                12.0,
-                0.0,
-                [1.0, 1.0, 0.95, 1.0],
-            );
-        }
+        Self::draw_text_input_contents(
+            mesh,
+            start_x + 6.0,
+            search_y + 6.0,
+            panel_w - 12.0,
+            8.0,
+            12.0,
+            0.0,
+            params.search_query,
+            params.search_focused,
+            Some("Search..."),
+            "",
+            [1.0, 1.0, 0.95, 1.0],
+            [0.55, 0.55, 0.60, 1.0],
+        );
     }
 
     /// Draws the JEI Recipe Inspector Modal dialog showing recipes, 3x3 pattern or smelting, and output.
@@ -6774,7 +6783,123 @@ impl UiBuilder {
         }
     }
 
-    /// Draws a labeled text input box with blinking caret when focused.
+    /// Draws the contents of a single-line text input box: optional prefix, placeholder,
+    /// selection highlight, horizontally scrolled visible glyphs, and a thin vertical caret bar
+    /// at the active cursor position when focused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_input_contents(
+        mesh: &mut UiMesh,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        char_w: f32,
+        char_h: f32,
+        spacing: f32,
+        input: &blockgame_core::TextInputState,
+        focused: bool,
+        placeholder: Option<&str>,
+        prefix: &str,
+        text_color: [f32; 4],
+        placeholder_color: [f32; 4],
+    ) {
+        let white_uv = TextureAtlas::get_uv_bounds(Self::WHITE_TILE);
+        let mut text_x = x;
+        let mut avail_w = max_w.max(12.0);
+
+        if !prefix.is_empty() {
+            Self::draw_string(mesh, x, y, prefix, char_w, char_h, spacing, text_color);
+            let pw = Self::string_width(prefix, char_w, spacing);
+            text_x += pw;
+            avail_w = (avail_w - pw).max(12.0);
+        }
+
+        if input.is_empty() && !focused {
+            if let Some(ph) = placeholder {
+                // Draw placeholder clipped to avail_w
+                let mut px = text_x;
+                for b in ph.bytes() {
+                    let cw = char_w * Self::get_char_width_ratio(b);
+                    if px + cw - text_x > avail_w {
+                        break;
+                    }
+                    Self::draw_char(mesh, px, y, cw, char_h, b, placeholder_color);
+                    px += cw + spacing;
+                }
+            }
+            return;
+        }
+
+        let display = input.display_text();
+        let chars: Vec<char> = display.chars().collect();
+        let mut char_xs: Vec<f32> = Vec::with_capacity(chars.len() + 1);
+        char_xs.push(0.0);
+        let mut accum = 0.0_f32;
+        for &ch in &chars {
+            let b = if ch.is_ascii() { ch as u8 } else { b'?' };
+            let cw = char_w * Self::get_char_width_ratio(b);
+            accum += cw + spacing;
+            char_xs.push(accum);
+        }
+
+        let total_w = accum;
+        let caret_idx = input.cursor_char_index().min(chars.len());
+        let caret_x = char_xs[caret_idx];
+        let view_w = (avail_w - 2.0).max(8.0);
+        let scroll_x = if total_w <= view_w || caret_x <= view_w {
+            0.0
+        } else {
+            (caret_x - view_w + 4.0).clamp(0.0, (total_w - view_w + 4.0).max(0.0))
+        };
+
+        // Draw selection highlight behind glyphs when focused
+        if focused {
+            if let Some((sel_start, sel_end)) = input.selection_char_range() {
+                let s0 = sel_start.min(chars.len());
+                let s1 = sel_end.min(chars.len());
+                let sx0 = (char_xs[s0] - scroll_x).clamp(0.0, avail_w);
+                let sx1 = (char_xs[s1] - scroll_x).clamp(0.0, avail_w);
+                if sx1 > sx0 {
+                    mesh.add_quad(
+                        text_x + sx0,
+                        y - 2.0,
+                        sx1 - sx0,
+                        char_h + 4.0,
+                        white_uv,
+                        [0.24, 0.52, 0.90, 0.55],
+                    );
+                }
+            }
+        }
+
+        // Draw only glyphs visible within the horizontal viewport
+        for (i, &ch) in chars.iter().enumerate() {
+            let gx0 = char_xs[i] - scroll_x;
+            let b = if ch.is_ascii() { ch as u8 } else { b'?' };
+            let cw = char_w * Self::get_char_width_ratio(b);
+            if gx0 + cw < 0.0 || gx0 > avail_w {
+                continue;
+            }
+            if gx0 >= -1.0 && gx0 + cw <= avail_w + 1.0 {
+                Self::draw_char(mesh, text_x + gx0, y, cw, char_h, b, text_color);
+            }
+        }
+
+        // Draw thin vertical caret bar at exact cursor position when focused
+        if focused {
+            let cx = (caret_x - scroll_x).clamp(0.0, avail_w);
+            mesh.add_quad(
+                text_x + cx,
+                y - 1.5,
+                1.5,
+                char_h + 3.0,
+                white_uv,
+                [0.96, 0.98, 1.0, 0.95],
+            );
+        }
+    }
+
+    /// Draws a labeled text input box with caret, selection highlight, and horizontal scrolling.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_input_box(
         mesh: &mut UiMesh,
         x: f32,
@@ -6782,7 +6907,7 @@ impl UiBuilder {
         w: f32,
         h: f32,
         label: &str,
-        value: &str,
+        value: &blockgame_core::TextInputState,
         placeholder: &str,
         focused: bool,
         cursor_pos: [f32; 2],
@@ -6820,34 +6945,21 @@ impl UiBuilder {
         let spacing = 1.0;
         let ty = y + (h - char_h) * 0.5;
 
-        if value.is_empty() && !focused {
-            Self::draw_string(
-                mesh,
-                x + 10.0,
-                ty,
-                placeholder,
-                char_w,
-                char_h,
-                spacing,
-                [0.45, 0.46, 0.52, 0.90],
-            );
-        } else {
-            let display = if focused {
-                format!("{}_", value)
-            } else {
-                value.to_string()
-            };
-            Self::draw_string(
-                mesh,
-                x + 10.0,
-                ty,
-                &display,
-                char_w,
-                char_h,
-                spacing,
-                [0.98, 0.98, 1.0, 1.0],
-            );
-        }
+        Self::draw_text_input_contents(
+            mesh,
+            x + 10.0,
+            ty,
+            w - 20.0,
+            char_w,
+            char_h,
+            spacing,
+            value,
+            focused,
+            Some(placeholder),
+            "",
+            [0.98, 0.98, 1.0, 1.0],
+            [0.45, 0.46, 0.52, 0.90],
+        );
     }
 
     pub const TITLE_BTN_SINGLEPLAYER: usize = 0;
@@ -7948,8 +8060,8 @@ impl UiBuilder {
         mesh: &mut UiMesh,
         screen_w: f32,
         screen_h: f32,
-        name_input: &str,
-        seed_input: &str,
+        name_input: &blockgame_core::TextInputState,
+        seed_input: &blockgame_core::TextInputState,
         focused_field: usize,
         game_mode: blockgame_core::GameMode,
         cursor_pos: [f32; 2],
@@ -8055,10 +8167,10 @@ impl UiBuilder {
 
         let folder_preview = format!(
             "Directory: saves/{}",
-            blockgame_core::save::sanitize_folder_name(if name_input.trim().is_empty() {
+            blockgame_core::save::sanitize_folder_name(if name_input.text().trim().is_empty() {
                 "New World"
             } else {
-                name_input
+                name_input.text()
             })
         );
         Self::draw_string(
@@ -8132,7 +8244,7 @@ impl UiBuilder {
             create_rect[3],
             "> Embark on Journey",
             cursor_pos,
-            !name_input.trim().is_empty(),
+            !name_input.text().trim().is_empty(),
         );
         Self::draw_menu_button(
             mesh,
@@ -9266,9 +9378,9 @@ impl UiBuilder {
         mesh: &mut UiMesh,
         screen_w: f32,
         screen_h: f32,
-        username_input: &str,
-        password_input: &str,
-        address_input: &str,
+        username_input: &blockgame_core::TextInputState,
+        password_input: &blockgame_core::TextInputState,
+        address_input: &blockgame_core::TextInputState,
         appearance: &blockgame_core::character::CharacterAppearance,
         preset_label: &str,
         focused_field: usize,
@@ -9376,7 +9488,6 @@ impl UiBuilder {
             cursor_pos,
         );
 
-        let masked_pass: String = "*".repeat(password_input.len());
         Self::draw_text_input_box(
             mesh,
             pass_r[0],
@@ -9384,7 +9495,7 @@ impl UiBuilder {
             pass_r[2],
             pass_r[3],
             "Account Password (optional):",
-            &masked_pass,
+            password_input,
             "Enter world password",
             focused_field == 1,
             cursor_pos,
@@ -9425,7 +9536,7 @@ impl UiBuilder {
         );
 
         let can_connect =
-            username_input.trim().len() >= 3 && !address_input.trim().is_empty();
+            username_input.text().trim().len() >= 3 && !address_input.text().trim().is_empty();
 
         Self::draw_menu_button(
             mesh,
@@ -9445,7 +9556,7 @@ impl UiBuilder {
             btns[2][3],
             "+ Host Realm",
             cursor_pos,
-            username_input.trim().len() >= 3,
+            username_input.text().trim().len() >= 3,
         );
         Self::draw_menu_button(
             mesh,
@@ -9953,14 +10064,219 @@ impl UiBuilder {
         segments
     }
 
-    /// Draws the in-game Multiplayer Chat Box (bottom-left) and the Tab Online Player List overlay.
+    /// Draws a string with an optional subtle dark drop shadow (used for open chat text).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_chat_text(
+        mesh: &mut UiMesh,
+        x: f32,
+        y: f32,
+        text: &str,
+        char_w: f32,
+        char_h: f32,
+        spacing: f32,
+        color: [f32; 4],
+        with_shadow: bool,
+    ) {
+        if with_shadow {
+            Self::draw_string(
+                mesh,
+                x + 1.2,
+                y + 1.2,
+                text,
+                char_w,
+                char_h,
+                spacing,
+                [0.0, 0.0, 0.0, color[3] * 0.78],
+            );
+        }
+        Self::draw_string(mesh, x, y, text, char_w, char_h, spacing, color);
+    }
+
+    /// Wraps a formatted chat entry into visual lines fitting within `max_w` logical pixels.
+    /// Preserves active `&`-color codes across wrapped lines, keeps clickable buttons intact,
+    /// and emits clickable link runs on every wrapped segment of oversized URLs.
+    fn wrap_chat_entry(
+        entry: &blockgame_core::net::ChatEntry,
+        alpha: f32,
+        max_w: f32,
+    ) -> Vec<Vec<WrappedChatRun>> {
+        let line = if entry.is_system {
+            format!("* {}", entry.message)
+        } else if entry.prefix.is_empty() {
+            format!("<{}> {}", entry.sender, entry.message)
+        } else {
+            format!("{}&r<{}> &f{}", entry.prefix, entry.sender, entry.message)
+        };
+        let default_col = if entry.is_system {
+            [0.98, 0.86, 0.35, alpha]
+        } else {
+            [0.95, 0.97, 1.0, alpha]
+        };
+
+        let segments = Self::parse_chat_segments(&line, alpha);
+        let mut lines: Vec<Vec<WrappedChatRun>> = vec![Vec::new()];
+        let mut cur_x = 0.0_f32;
+        let mut active_color = default_col;
+
+        let push_new_line = |lines: &mut Vec<Vec<WrappedChatRun>>, cur_x: &mut f32| {
+            lines.push(Vec::new());
+            *cur_x = 0.0;
+        };
+
+        for seg in segments {
+            match seg {
+                ChatSegment::Text(t) => {
+                    let spans = blockgame_core::parse_colored_spans(t, active_color);
+                    if let Some(last) = spans.last() {
+                        active_color = last.color;
+                    }
+                    for span in spans {
+                        // Split into alternating whitespace and non-whitespace tokens
+                        let mut rest = span.text.as_str();
+                        while !rest.is_empty() {
+                            let is_ws = rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false);
+                            let split_idx = rest
+                                .char_indices()
+                                .find(|&(_, c)| c.is_whitespace() != is_ws)
+                                .map(|(i, _)| i)
+                                .unwrap_or(rest.len());
+                            let token = &rest[..split_idx];
+                            rest = &rest[split_idx..];
+
+                            let tok_w = Self::string_width(token, 8.0, 1.0);
+                            if is_ws {
+                                // Avoid leading spaces at the start of a wrapped continuation line
+                                if cur_x == 0.0 && lines.len() > 1 {
+                                    continue;
+                                }
+                                if cur_x > 0.0 && cur_x + tok_w > max_w {
+                                    push_new_line(&mut lines, &mut cur_x);
+                                    continue;
+                                }
+                                lines.last_mut().unwrap().push(WrappedChatRun::Text {
+                                    text: token.to_string(),
+                                    color: span.color,
+                                });
+                                cur_x += tok_w;
+                            } else if tok_w <= max_w {
+                                if cur_x > 0.0 && cur_x + tok_w > max_w {
+                                    push_new_line(&mut lines, &mut cur_x);
+                                }
+                                lines.last_mut().unwrap().push(WrappedChatRun::Text {
+                                    text: token.to_string(),
+                                    color: span.color,
+                                });
+                                cur_x += tok_w;
+                            } else {
+                                // Oversized word: character-wrap across lines
+                                if cur_x > max_w * 0.6 && cur_x > 0.0 {
+                                    push_new_line(&mut lines, &mut cur_x);
+                                }
+                                let mut chunk = String::new();
+                                let mut chunk_w = 0.0_f32;
+                                for ch in token.chars() {
+                                    let b = if ch.is_ascii() { ch as u8 } else { b'?' };
+                                    let cw = 8.0 * Self::get_char_width_ratio(b) + 1.0;
+                                    if !chunk.is_empty() && cur_x + chunk_w + cw > max_w {
+                                        lines.last_mut().unwrap().push(WrappedChatRun::Text {
+                                            text: std::mem::take(&mut chunk),
+                                            color: span.color,
+                                        });
+                                        push_new_line(&mut lines, &mut cur_x);
+                                        chunk_w = 0.0;
+                                    }
+                                    chunk.push(ch);
+                                    chunk_w += cw;
+                                }
+                                if !chunk.is_empty() {
+                                    lines.last_mut().unwrap().push(WrappedChatRun::Text {
+                                        text: chunk,
+                                        color: span.color,
+                                    });
+                                    cur_x += chunk_w;
+                                }
+                            }
+                        }
+                    }
+                }
+                ChatSegment::Button {
+                    label,
+                    command,
+                    color,
+                    hover_color,
+                } => {
+                    let btn_w = Self::string_width(label, 7.5, 1.0) + 10.0;
+                    if cur_x > 0.0 && cur_x + btn_w > max_w {
+                        push_new_line(&mut lines, &mut cur_x);
+                    }
+                    lines.last_mut().unwrap().push(WrappedChatRun::Button {
+                        label: label.to_string(),
+                        command,
+                        color,
+                        hover_color,
+                    });
+                    cur_x += btn_w + 5.0;
+                }
+                ChatSegment::Link { label, url } => {
+                    let link_w = Self::string_width(label, 8.0, 1.0);
+                    if link_w <= max_w {
+                        if cur_x > 0.0 && cur_x + link_w > max_w {
+                            push_new_line(&mut lines, &mut cur_x);
+                        }
+                        lines.last_mut().unwrap().push(WrappedChatRun::Link {
+                            label: label.to_string(),
+                            url,
+                        });
+                        cur_x += link_w;
+                    } else {
+                        // Oversized URL: character-wrap while keeping every segment clickable
+                        if cur_x > max_w * 0.6 && cur_x > 0.0 {
+                            push_new_line(&mut lines, &mut cur_x);
+                        }
+                        let mut chunk = String::new();
+                        let mut chunk_w = 0.0_f32;
+                        for ch in label.chars() {
+                            let b = if ch.is_ascii() { ch as u8 } else { b'?' };
+                            let cw = 8.0 * Self::get_char_width_ratio(b) + 1.0;
+                            if !chunk.is_empty() && cur_x + chunk_w + cw > max_w {
+                                lines.last_mut().unwrap().push(WrappedChatRun::Link {
+                                    label: std::mem::take(&mut chunk),
+                                    url: url.clone(),
+                                });
+                                push_new_line(&mut lines, &mut cur_x);
+                                chunk_w = 0.0;
+                            }
+                            chunk.push(ch);
+                            chunk_w += cw;
+                        }
+                        if !chunk.is_empty() {
+                            lines.last_mut().unwrap().push(WrappedChatRun::Link {
+                                label: chunk,
+                                url,
+                            });
+                            cur_x += chunk_w;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remove any trailing empty line produced by trailing whitespace
+        if lines.len() > 1 && lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+            lines.pop();
+        }
+        lines
+    }
+
+    /// Draws the in-game Multiplayer Chat overlay (bottom-left) and the Tab Online Player List overlay.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_multiplayer_hud_overlays(
         mesh: &mut UiMesh,
         screen_w: f32,
         screen_h: f32,
         chat_history: &[blockgame_core::net::ChatEntry],
         chat_open: bool,
-        chat_input: &str,
+        chat_input: &blockgame_core::TextInputState,
         chat_scroll: usize,
         cursor_pos: [f32; 2],
         tab_held: bool,
@@ -9995,104 +10311,107 @@ impl UiBuilder {
             );
         }
 
-        // 2. Bottom-left Chat Log & Input Box
-        let visible_count = 10;
-        let visible_messages: Vec<&blockgame_core::net::ChatEntry> = if chat_open {
-            let total = chat_history.len();
-            let max_scroll = total.saturating_sub(visible_count);
-            let actual_scroll = chat_scroll.min(max_scroll);
-            chat_history
-                .iter()
-                .rev()
-                .skip(actual_scroll)
-                .take(visible_count)
-                .collect()
+        // 2. Bottom-left Floating Chat Log (wrapped at ~1/4 screen width) & Open Input Bar
+        let chat_x = 14.0;
+        let chat_wrap_w = (screen_w * 0.25).max(240.0);
+        let inner_wrap_w = (chat_wrap_w - 12.0).max(100.0);
+        let line_step = 20.0;
+        let visible_limit = if chat_open { 10 } else { 8 };
+
+        // Build chronological list of wrapped visual lines for eligible entries
+        let mut visual_lines: Vec<(Vec<WrappedChatRun>, f32)> = Vec::new();
+        for entry in chat_history {
+            let alpha = if chat_open {
+                0.92
+            } else {
+                if entry.age >= 9.0 {
+                    continue;
+                }
+                ((9.0 - entry.age) / 2.0).clamp(0.0, 0.88)
+            };
+            if alpha <= 0.02 {
+                continue;
+            }
+            for wrapped in Self::wrap_chat_entry(entry, alpha, inner_wrap_w) {
+                visual_lines.push((wrapped, alpha));
+            }
+        }
+
+        let total_lines = visual_lines.len();
+        let max_scroll = total_lines.saturating_sub(visible_limit);
+        let actual_scroll = if chat_open {
+            chat_scroll.min(max_scroll)
         } else {
-            chat_history
-                .iter()
-                .rev()
-                .filter(|m| m.age < 9.0)
-                .take(8)
-                .collect()
+            0
         };
 
-        let chat_x = 14.0;
-        let chat_w = 480.0_f32.min(screen_w * 0.55);
-        let mut msg_y = screen_h - 140.0;
-
-        // Subtle scrollbar on right edge when chat is open and exceeds visible count
-        if chat_open && chat_history.len() > visible_count {
-            let total = chat_history.len();
-            let max_scroll = total.saturating_sub(visible_count);
-            let actual_scroll = chat_scroll.min(max_scroll);
-            let sb_x = chat_x + chat_w - 4.0;
-            let sb_top = screen_h - 140.0 - (visible_count as f32 - 1.0) * 22.0;
-            let sb_height = (visible_count as f32) * 22.0;
+        // Subtle scrollbar on right edge of the wrapped column when chat is open and overflows
+        if chat_open && total_lines > visible_limit {
+            let sb_x = chat_x + chat_wrap_w - 4.0;
+            let sb_top = screen_h - 140.0 - (visible_limit as f32 - 1.0) * line_step;
+            let sb_height = (visible_limit as f32) * line_step;
             mesh.add_quad(sb_x, sb_top, 3.0, sb_height, white_uv, [0.10, 0.12, 0.18, 0.50]);
-            let thumb_h = (sb_height * (visible_count as f32 / total as f32)).max(16.0);
-            let thumb_ratio = if max_scroll > 0 { actual_scroll as f32 / max_scroll as f32 } else { 0.0 };
+            let thumb_h = (sb_height * (visible_limit as f32 / total_lines as f32)).max(16.0);
+            let thumb_ratio = if max_scroll > 0 {
+                actual_scroll as f32 / max_scroll as f32
+            } else {
+                0.0
+            };
             let thumb_y = (sb_top + sb_height - thumb_h) - thumb_ratio * (sb_height - thumb_h);
             mesh.add_quad(sb_x, thumb_y, 3.0, thumb_h, white_uv, [0.45, 0.70, 0.95, 0.85]);
 
             if actual_scroll > 0 {
                 let note = format!("▲ Scrolled up (+{})", actual_scroll);
-                Self::draw_string(mesh, chat_x + 6.0, sb_top - 16.0, &note, 7.0, 10.0, 1.0, [0.75, 0.85, 1.0, 0.85]);
+                Self::draw_chat_text(
+                    mesh,
+                    chat_x + 6.0,
+                    sb_top - 16.0,
+                    &note,
+                    7.0,
+                    10.0,
+                    1.0,
+                    [0.75, 0.85, 1.0, 0.88],
+                    true,
+                );
             }
         }
 
-        for entry in visible_messages {
-            let alpha = if chat_open {
-                0.88
-            } else {
-                ((9.0 - entry.age) / 2.0).clamp(0.0, 0.82)
-            };
-            if alpha <= 0.02 {
-                continue;
-            }
-            mesh.add_quad(
-                chat_x,
-                msg_y,
-                chat_w,
-                20.0,
-                white_uv,
-                [0.03, 0.04, 0.06, alpha * 0.72],
-            );
-            let line = if entry.is_system {
-                format!("* {}", entry.message)
-            } else if entry.prefix.is_empty() {
-                format!("<{}> {}", entry.sender, entry.message)
-            } else {
-                format!("{}&r<{}> &f{}", entry.prefix, entry.sender, entry.message)
-            };
-            let text_col = if entry.is_system {
-                [0.98, 0.86, 0.35, alpha]
-            } else {
-                [0.95, 0.97, 1.0, alpha]
-            };
-
-            let segments = Self::parse_chat_segments(&line, alpha);
+        let mut msg_y = screen_h - 140.0;
+        for (runs, alpha) in visual_lines
+            .iter()
+            .rev()
+            .skip(actual_scroll)
+            .take(visible_limit)
+        {
             let mut seg_x = chat_x + 6.0;
-            for seg in segments {
-                match seg {
-                    ChatSegment::Text(t) => {
-                        Self::draw_colored_string(
+            for run in runs {
+                match run {
+                    WrappedChatRun::Text { text, color } => {
+                        Self::draw_chat_text(
                             mesh,
                             seg_x,
                             msg_y + 4.0,
-                            t,
+                            text,
                             8.0,
                             11.5,
                             1.0,
-                            text_col,
+                            *color,
+                            chat_open,
                         );
-                        seg_x += Self::colored_string_width(t, 8.0, 1.0);
+                        seg_x += Self::string_width(text, 8.0, 1.0);
                     }
-                    ChatSegment::Button { label, command, color, hover_color } => {
+                    WrappedChatRun::Button {
+                        label,
+                        command,
+                        color,
+                        hover_color,
+                    } => {
                         let btn_w = Self::string_width(label, 7.5, 1.0) + 10.0;
                         let btn_h = 16.0;
                         let btn_y = msg_y + 2.0;
-                        let is_hovered = chat_open && Self::is_rect_hovered(cursor_pos, seg_x, btn_y, btn_w, btn_h);
-                        let bg = if is_hovered { hover_color } else { color };
+                        let is_hovered =
+                            chat_open && Self::is_rect_hovered(cursor_pos, seg_x, btn_y, btn_w, btn_h);
+                        let bg = if is_hovered { *hover_color } else { *color };
                         mesh.add_quad(seg_x, btn_y, btn_w, btn_h, white_uv, bg);
                         if is_hovered {
                             mesh.add_quad(seg_x - 1.0, btn_y - 1.0, btn_w + 2.0, 1.0, white_uv, [1.0, 1.0, 1.0, 0.9]);
@@ -10113,12 +10432,12 @@ impl UiBuilder {
                         if chat_open {
                             hitboxes.push(ChatActionHitbox {
                                 rect: [seg_x, btn_y, btn_w, btn_h],
-                                action: ChatAction::Command(command),
+                                action: ChatAction::Command(command.clone()),
                             });
                         }
                         seg_x += btn_w + 5.0;
                     }
-                    ChatSegment::Link { label, url } => {
+                    WrappedChatRun::Link { label, url } => {
                         let link_w = Self::string_width(label, 8.0, 1.0);
                         let link_h = 16.0;
                         let link_y = msg_y + 2.0;
@@ -10129,7 +10448,7 @@ impl UiBuilder {
                         } else {
                             [0.42, 0.78, 1.0, alpha.max(0.90)]
                         };
-                        Self::draw_string(
+                        Self::draw_chat_text(
                             mesh,
                             seg_x,
                             msg_y + 4.0,
@@ -10138,27 +10457,29 @@ impl UiBuilder {
                             11.5,
                             1.0,
                             link_col,
+                            chat_open,
                         );
                         mesh.add_quad(seg_x, msg_y + 16.0, link_w, 1.2, white_uv, link_col);
                         if chat_open {
                             hitboxes.push(ChatActionHitbox {
                                 rect: [seg_x, link_y, link_w, link_h],
-                                action: ChatAction::OpenUrl(url),
+                                action: ChatAction::OpenUrl(url.clone()),
                             });
                         }
                         seg_x += link_w;
                     }
                 }
             }
-            msg_y -= 22.0;
+            msg_y -= line_step;
         }
 
         if chat_open {
+            let input_w = 480.0_f32.min(screen_w * 0.55);
             let input_y = screen_h - 112.0;
             mesh.add_quad(
                 chat_x - 2.0,
                 input_y - 2.0,
-                chat_w + 4.0,
+                input_w + 4.0,
                 28.0,
                 white_uv,
                 [0.45, 0.75, 1.0, 0.90],
@@ -10166,21 +10487,25 @@ impl UiBuilder {
             mesh.add_quad(
                 chat_x,
                 input_y,
-                chat_w,
+                input_w,
                 24.0,
                 white_uv,
                 [0.05, 0.06, 0.09, 0.94],
             );
-            let prompt = format!("> {}_", chat_input);
-            Self::draw_string(
+            Self::draw_text_input_contents(
                 mesh,
                 chat_x + 6.0,
                 input_y + 6.0,
-                &prompt,
+                input_w - 12.0,
                 8.5,
                 12.0,
                 1.0,
+                chat_input,
+                true,
+                None,
+                "> ",
                 [1.0, 1.0, 1.0, 1.0],
+                [0.55, 0.60, 0.68, 1.0],
             );
         }
 
@@ -10477,7 +10802,7 @@ impl UiBuilder {
         screen_h: f32,
         snapshot: &blockgame_core::admin_panel::AdminPanelSnapshot,
         active_tab: blockgame_core::admin_panel::AdminTab,
-        input_text: &str,
+        input_state: &blockgame_core::TextInputState,
         selected_player: Option<&str>,
         selected_group: Option<&str>,
         selected_perm_player: Option<&str>,
@@ -10635,16 +10960,21 @@ impl UiBuilder {
             0.9,
             [0.68, 0.76, 0.86, 0.92],
         );
-        let displayed_input = format!("> {}_", input_text);
-        Self::draw_string(
+        let input_text = input_state.text();
+        Self::draw_text_input_contents(
             mesh,
             px + 18.0,
             input_y + 7.0,
-            &displayed_input,
+            panel_w - 36.0,
             7.6,
             11.0,
             1.0,
+            input_state,
+            true,
+            None,
+            "> ",
             [0.95, 0.98, 1.0, 1.0],
+            [0.55, 0.60, 0.68, 1.0],
         );
 
         let content_x = px + 14.0;
@@ -13063,7 +13393,7 @@ pub struct CharacterCreatorUiState {
     pub appearance: blockgame_core::character::CharacterAppearance,
     pub presets: Vec<blockgame_core::character::CharacterPreset>,
     pub selected_preset_name: Option<String>,
-    pub preset_name_input: String,
+    pub preset_name_input: blockgame_core::TextInputState,
     pub preset_input_focused: bool,
     pub face_zoom: bool,
     pub walk_preview: bool,
@@ -14545,11 +14875,12 @@ mod tests {
         let mut mesh = UiMesh::new();
         let registry = ItemRegistry::new();
         let catalog = [ItemId::DIAMOND_PICKAXE, ItemId::IRON_INGOT, ItemId::CHEST];
+        let jei_q = blockgame_core::TextInputState::new(64).with_text("pick");
         let params = JeiParams {
             catalog_items: &catalog,
             page: 0,
             total_pages: 1,
-            search_query: "pick",
+            search_query: &jei_q,
             search_focused: true,
         };
         let mut hovered = None;
@@ -14834,12 +15165,14 @@ mod tests {
         assert!(mesh.indices.len() > 0);
 
         // Create New World screen
+        let name_in = blockgame_core::TextInputState::new(32).with_text("My New World");
+        let seed_in = blockgame_core::TextInputState::new(32).with_text("12345");
         UiBuilder::build_create_world_screen(
             &mut mesh,
             1280.0,
             720.0,
-            "My New World",
-            "12345",
+            &name_in,
+            &seed_in,
             0,
             blockgame_core::GameMode::Survival,
             [640.0, 360.0],
@@ -14885,13 +15218,16 @@ mod tests {
             voice_enabled: true,
         };
         let sample_app = blockgame_core::character::CharacterAppearance::default();
+        let user_in = blockgame_core::TextInputState::new(16).with_text("Alice_99");
+        let pass_in = blockgame_core::TextInputState::new(32).password().with_text("secret123");
+        let addr_in = blockgame_core::TextInputState::new(48).with_text("127.0.0.1:25565");
         UiBuilder::build_multiplayer_lobby_screen(
             &mut mesh,
             1280.0,
             720.0,
-            "Alice_99",
-            "secret123",
-            "127.0.0.1:25565",
+            &user_in,
+            &pass_in,
+            &addr_in,
             &sample_app,
             "Wayfarer",
             0,
@@ -14924,13 +15260,14 @@ mod tests {
             is_system: false,
             age: 1.0,
         }];
+        let chat_input_hi = blockgame_core::TextInputState::new(120).with_text("Hi Bob");
         let _ = UiBuilder::draw_multiplayer_hud_overlays(
             &mut tag_mesh,
             1280.0,
             720.0,
             &chat,
             true,
-            "Hi Bob",
+            &chat_input_hi,
             0,
             [0.0, 0.0],
             true,
@@ -14950,13 +15287,14 @@ mod tests {
             is_system: true,
             age: 0.0,
         }];
+        let empty_input = blockgame_core::TextInputState::new(120);
         let hitboxes = UiBuilder::draw_multiplayer_hud_overlays(
             &mut button_mesh,
             1280.0,
             720.0,
             &tpa_chat,
             true,
-            "",
+            &empty_input,
             0,
             [0.0, 0.0],
             false,
@@ -14979,7 +15317,7 @@ mod tests {
                 appearance: profile.active_appearance,
                 presets: profile.all_presets(),
                 selected_preset_name: profile.selected_preset_name.clone(),
-                preset_name_input: "My Hero".to_string(),
+                preset_name_input: blockgame_core::TextInputState::new(24).with_text("My Hero"),
                 preset_input_focused: false,
                 face_zoom: false,
                 walk_preview: true,
@@ -15225,13 +15563,14 @@ mod tests {
             is_system: false,
             age: 0.0,
         };
+        let empty_input = blockgame_core::TextInputState::new(120);
         let hitboxes = UiBuilder::draw_multiplayer_hud_overlays(
             &mut mesh,
             1280.0,
             720.0,
             &[entry],
             true,
-            "",
+            &empty_input,
             0,
             [0.0, 0.0],
             false,
@@ -15272,13 +15611,14 @@ mod tests {
             ..Default::default()
         };
         let mut mesh = UiMesh::new();
+        let empty_admin_input = blockgame_core::TextInputState::new(120);
         let hbs = UiBuilder::draw_admin_panel(
             &mut mesh,
             1280.0,
             720.0,
             &snap,
             AdminTab::Players,
-            "",
+            &empty_admin_input,
             None,
             None,
             None,
@@ -15294,5 +15634,158 @@ mod tests {
             })
             .collect();
         assert_eq!(tab_actions, vec![AdminTab::Players, AdminTab::Chat]);
+    }
+
+    #[test]
+    fn test_chat_has_no_message_box_and_drop_shadow_only_when_open() {
+        let entry = blockgame_core::net::ChatEntry {
+            sender: "A".to_string(),
+            prefix: String::new(),
+            message: "Hi".to_string(),
+            is_system: false,
+            age: 0.0,
+        };
+        let empty_input = blockgame_core::TextInputState::new(120);
+
+        // Closed chat: "<A> Hi" has 5 non-space glyphs -> 5 quads = 20 vertices (no backdrop, no shadow!)
+        let mut closed_mesh = UiMesh::new();
+        UiBuilder::draw_multiplayer_hud_overlays(
+            &mut closed_mesh,
+            1280.0,
+            720.0,
+            &[entry.clone()],
+            false,
+            &empty_input,
+            0,
+            [0.0, 0.0],
+            false,
+            &[],
+            "A",
+            false,
+            "",
+        );
+        // 5 visible glyphs ('<', 'A', '>', 'H', 'i') * 4 verts each = 20 vertices
+        assert_eq!(closed_mesh.vertices.len(), 20);
+        // None of the closed chat vertices should be black shadow quads
+        assert!(closed_mesh.vertices.iter().all(|v| v.color[0] > 0.5));
+
+        // Open chat: message glyphs get a black shadow pass (2x glyph quads) + input box quads
+        let mut open_mesh = UiMesh::new();
+        UiBuilder::draw_multiplayer_hud_overlays(
+            &mut open_mesh,
+            1280.0,
+            720.0,
+            &[entry],
+            true,
+            &empty_input,
+            0,
+            [0.0, 0.0],
+            false,
+            &[],
+            "A",
+            false,
+            "",
+        );
+        let shadow_verts = open_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.color[0] == 0.0 && v.color[1] == 0.0 && v.color[2] == 0.0)
+            .count();
+        // 5 glyphs * 4 shadow verts = 20 black shadow vertices
+        assert_eq!(shadow_verts, 20);
+        // No dark message-row backdrop quad ([0.03, 0.04, 0.06, ...]) should exist
+        let old_backdrop_verts = open_mesh
+            .vertices
+            .iter()
+            .filter(|v| {
+                (v.color[0] - 0.03).abs() < 0.005
+                    && (v.color[1] - 0.04).abs() < 0.005
+                    && (v.color[2] - 0.06).abs() < 0.005
+            })
+            .count();
+        assert_eq!(old_backdrop_verts, 0);
+    }
+
+    #[test]
+    fn test_chat_wrapping_color_persistence_and_multiline_url_hitboxes() {
+        let entry = blockgame_core::net::ChatEntry {
+            sender: "Steve".to_string(),
+            prefix: String::new(),
+            message: "&aThis is a fairly long green chat message that should definitely wrap across multiple visual lines at one quarter screen width".to_string(),
+            is_system: false,
+            age: 0.0,
+        };
+        let wrapped = UiBuilder::wrap_chat_entry(&entry, 0.9, 308.0);
+        assert!(wrapped.len() >= 3, "expected >= 3 wrapped lines, got {}", wrapped.len());
+        // Color (&a green: [0.33, 1.0, 0.33, ...]) must persist onto continuation lines
+        for line in &wrapped[1..] {
+            for run in line {
+                if let WrappedChatRun::Text { color, .. } = run {
+                    assert!((color[1] - 1.0).abs() < 0.01 && (color[0] - 0.33).abs() < 0.01);
+                }
+            }
+        }
+
+        // Long URL wider than 1/4 screen width wraps and produces clickable hitboxes on every line
+        let long_url = "https://example.com/very/long/path/that/exceeds/one/quarter/of/a/1280px/screen/width";
+        let url_entry = blockgame_core::net::ChatEntry {
+            sender: "Mod".to_string(),
+            prefix: String::new(),
+            message: long_url.to_string(),
+            is_system: false,
+            age: 0.0,
+        };
+        let mut mesh = UiMesh::new();
+        let empty_input = blockgame_core::TextInputState::new(120);
+        let hitboxes = UiBuilder::draw_multiplayer_hud_overlays(
+            &mut mesh,
+            1280.0,
+            720.0,
+            &[url_entry],
+            true,
+            &empty_input,
+            0,
+            [0.0, 0.0],
+            false,
+            &[],
+            "Mod",
+            false,
+            "",
+        );
+        assert!(hitboxes.len() >= 2, "expected multi-line URL hitboxes, got {}", hitboxes.len());
+        assert!(hitboxes.iter().all(|h| h.action == ChatAction::OpenUrl(long_url.to_string())));
+    }
+
+    #[test]
+    fn test_shared_text_input_renderer_emits_selection_and_caret_quads() {
+        let mut input = blockgame_core::TextInputState::new(64).with_text("hello world");
+        input.select_all();
+        let mut mesh = UiMesh::new();
+        UiBuilder::draw_text_input_box(
+            &mut mesh,
+            100.0,
+            100.0,
+            240.0,
+            32.0,
+            "Test:",
+            &input,
+            "placeholder",
+            true,
+            [0.0, 0.0],
+        );
+        // Selection highlight quad ([0.24, 0.52, 0.90, 0.55]) must be present
+        let has_selection = mesh.vertices.iter().any(|v| {
+            (v.color[0] - 0.24).abs() < 0.01
+                && (v.color[1] - 0.52).abs() < 0.01
+                && (v.color[2] - 0.90).abs() < 0.01
+        });
+        assert!(has_selection, "expected selection highlight quad");
+        // Thin vertical caret bar ([0.96, 0.98, 1.0, 0.95]) must be present
+        let has_caret = mesh.vertices.iter().any(|v| {
+            (v.color[0] - 0.96).abs() < 0.01
+                && (v.color[1] - 0.98).abs() < 0.01
+                && (v.color[3] - 0.95).abs() < 0.01
+        });
+        assert!(has_caret, "expected vertical caret bar quad");
     }
 }

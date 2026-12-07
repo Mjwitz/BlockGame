@@ -32,6 +32,7 @@ pub mod save;
 pub mod skills;
 pub mod storage;
 pub mod temple;
+pub mod text_input;
 pub mod tool;
 pub mod village;
 pub mod voice;
@@ -119,6 +120,10 @@ pub use temple::{
     TempleBounds, TempleInstanceState, TempleKind, TempleManager, ARENA_BAND_START_X,
     ARENA_FLOOR_Y, ARENA_HALF_SIZE, ARENA_HEIGHT, ARENA_ORIGIN_BASE_X, BOSS_HUD_MAX_DISTANCE,
     BOSS_RECHALLENGE_COOLDOWN_SECS, TEMPLE_GRID_SIZE, TEMPLE_SPAWN_CHANCE_PERCENT,
+};
+pub use text_input::{
+    ChatHistory, ClipboardProvider, NoopClipboard, TextInputEvent, TextInputFilter, TextInputKey,
+    TextInputModifiers, TextInputState,
 };
 pub use tool::{ToolTier, ToolType};
 pub use village::{
