@@ -7,7 +7,8 @@ use crate::controller_glyphs::{
 };
 use blockgame_core::{
     crafting::CraftingGrid,
-    item::{Inventory, ItemId, ItemRegistry, ItemSlot},
+    item::{Inventory, ItemCategory, ItemId, ItemRegistry, ItemSlot},
+    recipe_browser::CraftingAssistAvailability,
     world::FurnaceState,
 };
 
@@ -350,6 +351,8 @@ pub struct JeiParams<'a> {
     pub total_pages: usize,
     pub search_query: &'a blockgame_core::TextInputState,
     pub search_focused: bool,
+    pub active_tab: ItemCategory,
+    pub search_active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -359,6 +362,60 @@ pub struct RecipeModalParams<'a> {
     pub recipe_index: usize,
     pub total_recipes: usize,
     pub is_usage_mode: bool,
+    pub can_go_back: bool,
+    pub assist_availability: CraftingAssistAvailability,
+    pub missing_slots: [bool; 9],
+    pub status_message: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecipeBrowserLayout {
+    pub panel_bounds: [f32; 4],
+    pub tab_rects: [[f32; 4]; 9],
+    pub prev_btn: [f32; 4],
+    pub next_btn: [f32; 4],
+    pub header_y: f32,
+    pub panel_w: f32,
+    pub grid_start: [f32; 2],
+    pub slot_rects: Vec<[f32; 4]>,
+    pub search_rect: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeBrowserHit {
+    Tab(ItemCategory),
+    PrevPage,
+    NextPage,
+    SearchBar,
+    ItemSlot(usize),
+    PanelBackground,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecipeModalLayout {
+    pub modal_bounds: [f32; 4],
+    pub close_btn: [f32; 4],
+    pub back_btn: [f32; 4],
+    pub prev_btn: [f32; 4],
+    pub next_btn: [f32; 4],
+    pub content_box: [f32; 4],
+    pub input_slots: [[f32; 4]; 9],
+    pub arrow_pos: [f32; 2],
+    pub output_slot: [f32; 4],
+    pub assist_btn: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeModalHit {
+    Outside,
+    Close,
+    Back,
+    PrevVariant,
+    NextVariant,
+    InputSlot(usize),
+    OutputSlot,
+    AssistButton,
+    Inside,
 }
 
 /// Snapshot of client settings passed to `UiBuilder::build_settings_screen`.
@@ -5822,7 +5879,256 @@ impl UiBuilder {
         );
     }
 
-    /// Draws the JEI (Just Enough Items) Item Index Grid, Pagination, and Search Bar on the right side.
+    /// Computes shared geometry for the 9-tab Recipe Browser sidebar on the right edge.
+    pub fn recipe_browser_layout(screen_w: f32, screen_h: f32) -> RecipeBrowserLayout {
+        let slot_size = Self::JEI_SLOT_SIZE;
+        let slot_gap = Self::JEI_SLOT_GAP;
+        let cols = Self::JEI_COLS;
+        let rows = Self::JEI_ROWS;
+        let panel_w = (cols as f32) * (slot_size + slot_gap) - slot_gap;
+        let start_x = screen_w - panel_w - 20.0;
+
+        let top_y = ((screen_h - 436.0) * 0.5).max(8.0);
+        let tabs_y = top_y;
+        let page_y = tabs_y + 30.0;
+        let grid_y = page_y + 26.0;
+
+        let tab_size = 26.0;
+        let tab_gap = 3.0;
+        let tabs_total_w = 9.0 * tab_size + 8.0 * tab_gap;
+        let tabs_start_x = start_x + (panel_w - tabs_total_w) * 0.5;
+        let mut tab_rects = [[0.0; 4]; 9];
+        for (i, rect) in tab_rects.iter_mut().enumerate() {
+            *rect = [
+                tabs_start_x + (i as f32) * (tab_size + tab_gap),
+                tabs_y,
+                tab_size,
+                tab_size,
+            ];
+        }
+
+        let btn_w = 24.0;
+        let btn_h = 20.0;
+        let prev_btn = [start_x, page_y, btn_w, btn_h];
+        let next_btn = [start_x + panel_w - btn_w, page_y, btn_w, btn_h];
+
+        let mut slot_rects = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            for c in 0..cols {
+                let sx = start_x + (c as f32) * (slot_size + slot_gap);
+                let sy = grid_y + (r as f32) * (slot_size + slot_gap);
+                slot_rects.push([sx, sy, slot_size, slot_size]);
+            }
+        }
+
+        let search_y = grid_y + (rows as f32) * (slot_size + slot_gap) + 8.0;
+        let search_h = 24.0;
+        let search_rect = [start_x, search_y, panel_w, search_h];
+        let panel_bounds = [
+            start_x - 6.0,
+            tabs_y - 6.0,
+            panel_w + 12.0,
+            (search_y + search_h + 6.0) - (tabs_y - 6.0),
+        ];
+
+        RecipeBrowserLayout {
+            panel_bounds,
+            tab_rects,
+            prev_btn,
+            next_btn,
+            header_y: page_y,
+            panel_w,
+            grid_start: [start_x, grid_y],
+            slot_rects,
+            search_rect,
+        }
+    }
+
+    /// Hit-tests cursor coordinates `(cx, cy)` against the Recipe Browser sidebar.
+    pub fn hit_test_recipe_browser(
+        screen_w: f32,
+        screen_h: f32,
+        cx: f32,
+        cy: f32,
+    ) -> Option<RecipeBrowserHit> {
+        let layout = Self::recipe_browser_layout(screen_w, screen_h);
+        let p = [cx, cy];
+
+        for (i, r) in layout.tab_rects.iter().enumerate() {
+            if Self::is_rect_hovered(p, r[0], r[1], r[2], r[3]) {
+                return Some(RecipeBrowserHit::Tab(ItemCategory::ALL_TABS[i]));
+            }
+        }
+        if Self::is_rect_hovered(
+            p,
+            layout.prev_btn[0],
+            layout.prev_btn[1],
+            layout.prev_btn[2],
+            layout.prev_btn[3],
+        ) {
+            return Some(RecipeBrowserHit::PrevPage);
+        }
+        if Self::is_rect_hovered(
+            p,
+            layout.next_btn[0],
+            layout.next_btn[1],
+            layout.next_btn[2],
+            layout.next_btn[3],
+        ) {
+            return Some(RecipeBrowserHit::NextPage);
+        }
+        if Self::is_rect_hovered(
+            p,
+            layout.search_rect[0],
+            layout.search_rect[1],
+            layout.search_rect[2],
+            layout.search_rect[3],
+        ) {
+            return Some(RecipeBrowserHit::SearchBar);
+        }
+        for (idx, r) in layout.slot_rects.iter().enumerate() {
+            if Self::is_rect_hovered(p, r[0], r[1], r[2], r[3]) {
+                return Some(RecipeBrowserHit::ItemSlot(idx));
+            }
+        }
+        if Self::is_rect_hovered(
+            p,
+            layout.panel_bounds[0],
+            layout.panel_bounds[1],
+            layout.panel_bounds[2],
+            layout.panel_bounds[3],
+        ) {
+            return Some(RecipeBrowserHit::PanelBackground);
+        }
+        None
+    }
+
+    /// Computes shared geometry for the centered Recipe Browser recipe/usage modal.
+    pub fn recipe_modal_layout(screen_w: f32, screen_h: f32) -> RecipeModalLayout {
+        let modal_w = 460.0;
+        let modal_h = 340.0;
+        let mx = (screen_w - modal_w) * 0.5;
+        let my = (screen_h - modal_h) * 0.5;
+
+        let close_size = 24.0;
+        let close_btn = [mx + modal_w - close_size - 6.0, my + 6.0, close_size, close_size];
+        let back_btn = [mx + 8.0, my + 6.0, 58.0, 24.0];
+
+        let sub_y = my + 44.0;
+        let prev_btn = [mx + 20.0, sub_y, 22.0, 20.0];
+        let next_btn = [mx + 50.0, sub_y, 22.0, 20.0];
+
+        let box_x = mx + 20.0;
+        let box_y = my + 76.0;
+        let box_w = modal_w - 40.0;
+        let box_h = modal_h - 96.0;
+        let content_box = [box_x, box_y, box_w, box_h];
+
+        let slot_size = Self::SLOT_SIZE;
+        let slot_gap = Self::SLOT_GAP;
+        let grid_start_x = box_x + 28.0;
+        let grid_start_y = box_y + 20.0;
+
+        let mut input_slots = [[0.0; 4]; 9];
+        for gy in 0..3 {
+            for gx in 0..3 {
+                let idx = gy * 3 + gx;
+                input_slots[idx] = [
+                    grid_start_x + (gx as f32) * (slot_size + slot_gap),
+                    grid_start_y + (gy as f32) * (slot_size + slot_gap),
+                    slot_size,
+                    slot_size,
+                ];
+            }
+        }
+
+        let arrow_x = grid_start_x + 3.0 * (slot_size + slot_gap) + 24.0;
+        let arrow_y = grid_start_y + (slot_size + slot_gap) * 1.5 - 6.0;
+        let out_x = arrow_x + 64.0;
+        let out_y = grid_start_y + (slot_size + slot_gap) * 1.5 - 28.0;
+        let out_size = 56.0;
+
+        let assist_btn = [box_x + 214.0, box_y + 144.0, 190.0, 32.0];
+
+        RecipeModalLayout {
+            modal_bounds: [mx, my, modal_w, modal_h],
+            close_btn,
+            back_btn,
+            prev_btn,
+            next_btn,
+            content_box,
+            input_slots,
+            arrow_pos: [arrow_x, arrow_y],
+            output_slot: [out_x, out_y, out_size, out_size],
+            assist_btn,
+        }
+    }
+
+    /// Hit-tests cursor coordinates `(cx, cy)` against the Recipe Modal controls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit_test_recipe_modal(
+        screen_w: f32,
+        screen_h: f32,
+        cx: f32,
+        cy: f32,
+        can_go_back: bool,
+        total_recipes: usize,
+        is_world_gen: bool,
+        assist_visible: bool,
+    ) -> RecipeModalHit {
+        let layout = Self::recipe_modal_layout(screen_w, screen_h);
+        let p = [cx, cy];
+
+        let mb = layout.modal_bounds;
+        if !Self::is_rect_hovered(p, mb[0], mb[1], mb[2], mb[3]) {
+            return RecipeModalHit::Outside;
+        }
+
+        let cb = layout.close_btn;
+        if Self::is_rect_hovered(p, cb[0], cb[1], cb[2], cb[3]) {
+            return RecipeModalHit::Close;
+        }
+
+        if can_go_back {
+            let bb = layout.back_btn;
+            if Self::is_rect_hovered(p, bb[0], bb[1], bb[2], bb[3]) {
+                return RecipeModalHit::Back;
+            }
+        }
+
+        if total_recipes > 1 {
+            let pr = layout.prev_btn;
+            if Self::is_rect_hovered(p, pr[0], pr[1], pr[2], pr[3]) {
+                return RecipeModalHit::PrevVariant;
+            }
+            let nr = layout.next_btn;
+            if Self::is_rect_hovered(p, nr[0], nr[1], nr[2], nr[3]) {
+                return RecipeModalHit::NextVariant;
+            }
+        }
+
+        if !is_world_gen {
+            for (idx, r) in layout.input_slots.iter().enumerate() {
+                if Self::is_rect_hovered(p, r[0], r[1], r[2], r[3]) {
+                    return RecipeModalHit::InputSlot(idx);
+                }
+            }
+            let ob = layout.output_slot;
+            if Self::is_rect_hovered(p, ob[0], ob[1], ob[2], ob[3]) {
+                return RecipeModalHit::OutputSlot;
+            }
+            if assist_visible {
+                let ab = layout.assist_btn;
+                if Self::is_rect_hovered(p, ab[0], ab[1], ab[2], ab[3]) {
+                    return RecipeModalHit::AssistButton;
+                }
+            }
+        }
+
+        RecipeModalHit::Inside
+    }
+
+    /// Draws the 9-tab Recipe Browser Item Index Grid, Pagination, and Search Bar on the right side.
     pub fn draw_jei_panel(
         mesh: &mut UiMesh,
         screen_w: f32,
@@ -5832,38 +6138,68 @@ impl UiBuilder {
         registry: &ItemRegistry,
         hovered_item_name: &mut Option<&str>,
     ) {
+        let layout = Self::recipe_browser_layout(screen_w, screen_h);
         let slot_size = Self::JEI_SLOT_SIZE;
-        let slot_gap = Self::JEI_SLOT_GAP;
-        let cols = Self::JEI_COLS;
-        let rows = Self::JEI_ROWS;
-        let panel_w = (cols as f32) * (slot_size + slot_gap) - slot_gap;
-        let start_x = screen_w - panel_w - 20.0;
-        let start_y = screen_h * 0.5 - 210.0;
 
         let slot_uv = TextureAtlas::get_uv_bounds(Self::SLOT_BG_TILE);
         let highlight_uv = TextureAtlas::get_uv_bounds(Self::SLOT_HIGHLIGHT_TILE);
         let white_uv = TextureAtlas::get_uv_bounds(Self::WHITE_TILE);
 
-        // 1. Pagination Controls Header
-        let page_y = start_y - 28.0;
-        let btn_w = 26.0;
-        let btn_h = 20.0;
+        // 0. 9 Category Icon Tabs Row
+        for (i, tab) in ItemCategory::ALL_TABS.iter().enumerate() {
+            let r = layout.tab_rects[i];
+            let is_active = *tab == params.active_tab;
+            let hovered = Self::is_rect_hovered(cursor_pos, r[0], r[1], r[2], r[3]);
 
-        // Prev Button [<]
-        let prev_x = start_x;
-        let prev_hovered = cursor_pos[0] >= prev_x
-            && cursor_pos[0] <= prev_x + btn_w
-            && cursor_pos[1] >= page_y
-            && cursor_pos[1] <= page_y + btn_h;
+            let (border_col, fill_col) = if is_active && !params.search_active {
+                ([0.96, 0.78, 0.28, 1.0], [0.22, 0.22, 0.28, 0.96])
+            } else if is_active {
+                ([0.55, 0.50, 0.35, 0.85], [0.16, 0.16, 0.20, 0.92])
+            } else if hovered {
+                ([0.65, 0.68, 0.76, 1.0], [0.20, 0.20, 0.25, 0.95])
+            } else {
+                ([0.28, 0.28, 0.34, 0.95], [0.11, 0.11, 0.14, 0.92])
+            };
+
+            mesh.add_quad(r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0, white_uv, border_col);
+            mesh.add_quad(r[0], r[1], r[2], r[3], white_uv, fill_col);
+
+            if let Some(def) = registry.get(tab.icon_item()) {
+                let icon_uv = TextureAtlas::get_uv_bounds(def.icon_tile as u16);
+                let pad = 3.0;
+                let tint = if params.search_active && !hovered {
+                    [0.75, 0.75, 0.78, 0.9]
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                mesh.add_quad(
+                    r[0] + pad,
+                    r[1] + pad,
+                    r[2] - pad * 2.0,
+                    r[3] - pad * 2.0,
+                    icon_uv,
+                    tint,
+                );
+            }
+
+            if hovered {
+                *hovered_item_name = Some(tab.label());
+            }
+        }
+
+        // 1. Pagination & Active Tab Header
+        let page_y = layout.header_y;
+        let prev = layout.prev_btn;
+        let prev_hovered = Self::is_rect_hovered(cursor_pos, prev[0], prev[1], prev[2], prev[3]);
         let prev_color = if prev_hovered {
             [0.35, 0.35, 0.40, 1.0]
         } else {
             [0.20, 0.20, 0.22, 1.0]
         };
-        mesh.add_quad(prev_x, page_y, btn_w, btn_h, white_uv, prev_color);
+        mesh.add_quad(prev[0], prev[1], prev[2], prev[3], white_uv, prev_color);
         Self::draw_char(
             mesh,
-            prev_x + 9.0,
+            prev[0] + 8.0,
             page_y + 4.0,
             8.0,
             12.0,
@@ -5871,36 +6207,47 @@ impl UiBuilder {
             [0.95, 0.95, 0.95, 1.0],
         );
 
-        // Page Indicator: "1 / 2"
-        let page_text = format!("{} / {}", params.page + 1, params.total_pages.max(1));
-        let text_w = page_text.len() as f32 * 9.0;
-        let text_x = start_x + (panel_w - text_w) * 0.5;
+        let page_text = if params.search_active {
+            format!("Search {}/{}", params.page + 1, params.total_pages.max(1))
+        } else {
+            format!(
+                "{} {}/{}",
+                params.active_tab.label(),
+                params.page + 1,
+                params.total_pages.max(1)
+            )
+        };
+        let char_w = 7.5;
+        let spacing = 0.8;
+        let text_w = Self::string_width(&page_text, char_w, spacing);
+        let text_x = layout.grid_start[0] + (layout.panel_w - text_w) * 0.5;
+        let header_col = if params.search_active {
+            [0.98, 0.85, 0.45, 1.0]
+        } else {
+            [0.88, 0.88, 0.94, 1.0]
+        };
         Self::draw_string(
             mesh,
             text_x,
-            page_y + 4.0,
+            page_y + 4.5,
             &page_text,
-            8.0,
-            12.0,
-            1.0,
-            [0.85, 0.85, 0.90, 1.0],
+            char_w,
+            11.0,
+            spacing,
+            header_col,
         );
 
-        // Next Button [>]
-        let next_x = start_x + panel_w - btn_w;
-        let next_hovered = cursor_pos[0] >= next_x
-            && cursor_pos[0] <= next_x + btn_w
-            && cursor_pos[1] >= page_y
-            && cursor_pos[1] <= page_y + btn_h;
+        let next = layout.next_btn;
+        let next_hovered = Self::is_rect_hovered(cursor_pos, next[0], next[1], next[2], next[3]);
         let next_color = if next_hovered {
             [0.35, 0.35, 0.40, 1.0]
         } else {
             [0.20, 0.20, 0.22, 1.0]
         };
-        mesh.add_quad(next_x, page_y, btn_w, btn_h, white_uv, next_color);
+        mesh.add_quad(next[0], next[1], next[2], next[3], white_uv, next_color);
         Self::draw_char(
             mesh,
-            next_x + 9.0,
+            next[0] + 8.0,
             page_y + 4.0,
             8.0,
             12.0,
@@ -5909,83 +6256,67 @@ impl UiBuilder {
         );
 
         // 2. 6x8 Item Catalog Grid (48 items per page)
-        let items_per_page = cols * rows;
+        let items_per_page = Self::JEI_COLS * Self::JEI_ROWS;
         let page_offset = params.page * items_per_page;
 
-        for r in 0..rows {
-            for c in 0..cols {
-                let slot_idx = page_offset + r * cols + c;
-                let sx = start_x + (c as f32) * (slot_size + slot_gap);
-                let sy = start_y + (r as f32) * (slot_size + slot_gap);
+        for (i, r) in layout.slot_rects.iter().enumerate() {
+            let slot_idx = page_offset + i;
+            let sx = r[0];
+            let sy = r[1];
 
-                mesh.add_quad(sx, sy, slot_size, slot_size, slot_uv, [1.0, 1.0, 1.0, 0.9]);
+            mesh.add_quad(sx, sy, slot_size, slot_size, slot_uv, [1.0, 1.0, 1.0, 0.9]);
 
-                if slot_idx < params.catalog_items.len() {
-                    let item_id = params.catalog_items[slot_idx];
-                    if let Some(def) = registry.get(item_id) {
-                        let icon_uv = TextureAtlas::get_uv_bounds(def.icon_tile as u16);
-                        let pad = 5.0;
+            if slot_idx < params.catalog_items.len() {
+                let item_id = params.catalog_items[slot_idx];
+                if let Some(def) = registry.get(item_id) {
+                    let icon_uv = TextureAtlas::get_uv_bounds(def.icon_tile as u16);
+                    let pad = 5.0;
+                    mesh.add_quad(
+                        sx + pad,
+                        sy + pad,
+                        slot_size - pad * 2.0,
+                        slot_size - pad * 2.0,
+                        icon_uv,
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+
+                    if Self::is_rect_hovered(cursor_pos, sx, sy, slot_size, slot_size) {
                         mesh.add_quad(
-                            sx + pad,
-                            sy + pad,
-                            slot_size - pad * 2.0,
-                            slot_size - pad * 2.0,
-                            icon_uv,
+                            sx - 2.0,
+                            sy - 2.0,
+                            slot_size + 4.0,
+                            slot_size + 4.0,
+                            highlight_uv,
                             [1.0, 1.0, 1.0, 1.0],
                         );
-
-                        if cursor_pos[0] >= sx
-                            && cursor_pos[0] <= sx + slot_size
-                            && cursor_pos[1] >= sy
-                            && cursor_pos[1] <= sy + slot_size
-                        {
-                            mesh.add_quad(
-                                sx - 2.0,
-                                sy - 2.0,
-                                slot_size + 4.0,
-                                slot_size + 4.0,
-                                highlight_uv,
-                                [1.0, 1.0, 1.0, 1.0],
-                            );
-                            *hovered_item_name = Some(def.display_name);
-                        }
+                        *hovered_item_name = Some(def.display_name);
                     }
                 }
             }
         }
 
         // 3. Search Bar
-        let search_y = start_y + (rows as f32) * (slot_size + slot_gap) + 8.0;
-        let search_h = 24.0;
+        let sr = layout.search_rect;
         let border_color = if params.search_focused {
             [0.95, 0.85, 0.30, 1.0]
         } else {
             [0.40, 0.40, 0.45, 1.0]
         };
-        // Outer border
         mesh.add_quad(
-            start_x - 1.0,
-            search_y - 1.0,
-            panel_w + 2.0,
-            search_h + 2.0,
+            sr[0] - 1.0,
+            sr[1] - 1.0,
+            sr[2] + 2.0,
+            sr[3] + 2.0,
             white_uv,
             border_color,
         );
-        // Inner box
-        mesh.add_quad(
-            start_x,
-            search_y,
-            panel_w,
-            search_h,
-            white_uv,
-            [0.08, 0.08, 0.10, 0.96],
-        );
+        mesh.add_quad(sr[0], sr[1], sr[2], sr[3], white_uv, [0.08, 0.08, 0.10, 0.96]);
 
         Self::draw_text_input_contents(
             mesh,
-            start_x + 6.0,
-            search_y + 6.0,
-            panel_w - 12.0,
+            sr[0] + 6.0,
+            sr[1] + 6.0,
+            sr[2] - 12.0,
             8.0,
             12.0,
             0.0,
@@ -5998,7 +6329,8 @@ impl UiBuilder {
         );
     }
 
-    /// Draws the JEI Recipe Inspector Modal dialog showing recipes, 3x3 pattern or smelting, and output.
+    /// Draws the Recipe Browser Recipe Inspector Modal with < Back history, missing-ingredient
+    /// highlights, and the Crafting Assist button.
     pub fn draw_recipe_modal(
         mesh: &mut UiMesh,
         screen_w: f32,
@@ -6008,6 +6340,7 @@ impl UiBuilder {
         registry: &ItemRegistry,
         hovered_item_name: &mut Option<&str>,
     ) {
+        let layout = Self::recipe_modal_layout(screen_w, screen_h);
         let white_uv = TextureAtlas::get_uv_bounds(Self::WHITE_TILE);
         let slot_uv = TextureAtlas::get_uv_bounds(Self::SLOT_BG_TILE);
         let highlight_uv = TextureAtlas::get_uv_bounds(Self::SLOT_HIGHLIGHT_TILE);
@@ -6023,12 +6356,8 @@ impl UiBuilder {
         );
 
         // 2. Modal Window Frame
-        let modal_w = 460.0;
-        let modal_h = 340.0;
-        let mx = (screen_w - modal_w) * 0.5;
-        let my = (screen_h - modal_h) * 0.5;
+        let [mx, my, modal_w, modal_h] = layout.modal_bounds;
 
-        // Shadow & outer border
         mesh.add_quad(
             mx - 3.0,
             my - 3.0,
@@ -6037,31 +6366,53 @@ impl UiBuilder {
             white_uv,
             [0.04, 0.04, 0.05, 0.98],
         );
-        // Main window background
         mesh.add_quad(mx, my, modal_w, modal_h, white_uv, [0.18, 0.18, 0.20, 0.98]);
-        // Top header banner
         mesh.add_quad(mx, my, modal_w, 36.0, white_uv, [0.12, 0.12, 0.14, 1.0]);
 
+        // Back Button [< Back] when drill-down history is present
+        if params.can_go_back {
+            let bb = layout.back_btn;
+            let back_hov = Self::is_rect_hovered(cursor_pos, bb[0], bb[1], bb[2], bb[3]);
+            let back_border = if back_hov {
+                [0.90, 0.78, 0.32, 1.0]
+            } else {
+                [0.36, 0.38, 0.44, 1.0]
+            };
+            let back_fill = if back_hov {
+                [0.26, 0.28, 0.34, 1.0]
+            } else {
+                [0.18, 0.19, 0.23, 1.0]
+            };
+            mesh.add_quad(bb[0] - 1.0, bb[1] - 1.0, bb[2] + 2.0, bb[3] + 2.0, white_uv, back_border);
+            mesh.add_quad(bb[0], bb[1], bb[2], bb[3], white_uv, back_fill);
+            Self::draw_string(
+                mesh,
+                bb[0] + 6.0,
+                bb[1] + 6.5,
+                "< Back",
+                7.5,
+                11.0,
+                0.5,
+                [0.95, 0.95, 0.98, 1.0],
+            );
+            if back_hov {
+                *hovered_item_name = Some("Go back to previous recipe");
+            }
+        }
+
         // Close Button [X]
-        let close_size = 24.0;
-        let close_x = mx + modal_w - close_size - 6.0;
-        let close_y = my + 6.0;
-        let close_hovered = cursor_pos[0] >= close_x
-            && cursor_pos[0] <= close_x + close_size
-            && cursor_pos[1] >= close_y
-            && cursor_pos[1] <= close_y + close_size;
+        let cb = layout.close_btn;
+        let close_hovered = Self::is_rect_hovered(cursor_pos, cb[0], cb[1], cb[2], cb[3]);
         let close_col = if close_hovered {
             [0.85, 0.25, 0.25, 1.0]
         } else {
             [0.65, 0.18, 0.18, 1.0]
         };
-        mesh.add_quad(
-            close_x, close_y, close_size, close_size, white_uv, close_col,
-        );
+        mesh.add_quad(cb[0], cb[1], cb[2], cb[3], white_uv, close_col);
         Self::draw_char(
             mesh,
-            close_x + 8.0,
-            close_y + 6.0,
+            cb[0] + 8.0,
+            cb[1] + 6.0,
             8.0,
             12.0,
             b'X',
@@ -6077,9 +6428,14 @@ impl UiBuilder {
             "Recipe: "
         };
         let full_title = format!("{}{}", header_prefix, target_name);
+        let title_x = if params.can_go_back {
+            mx + 74.0
+        } else {
+            mx + 12.0
+        };
         Self::draw_string(
             mesh,
-            mx + 12.0,
+            title_x,
             my + 12.0,
             &full_title,
             8.0,
@@ -6089,47 +6445,39 @@ impl UiBuilder {
         );
 
         // Subheader: Recipe Cycle buttons & Category
-        let sub_y = my + 44.0;
+        let sub_y = layout.prev_btn[1];
         if params.total_recipes > 1 {
-            let prev_rx = mx + 20.0;
-            let next_rx = mx + 50.0;
-            let btn_w = 22.0;
-            let btn_h = 20.0;
+            let pr = layout.prev_btn;
+            let nr = layout.next_btn;
 
-            let prev_hov = cursor_pos[0] >= prev_rx
-                && cursor_pos[0] <= prev_rx + btn_w
-                && cursor_pos[1] >= sub_y
-                && cursor_pos[1] <= sub_y + btn_h;
+            let prev_hov = Self::is_rect_hovered(cursor_pos, pr[0], pr[1], pr[2], pr[3]);
             let prev_col = if prev_hov {
                 [0.35, 0.35, 0.40, 1.0]
             } else {
                 [0.22, 0.22, 0.25, 1.0]
             };
-            mesh.add_quad(prev_rx, sub_y, btn_w, btn_h, white_uv, prev_col);
+            mesh.add_quad(pr[0], pr[1], pr[2], pr[3], white_uv, prev_col);
             Self::draw_char(
                 mesh,
-                prev_rx + 7.0,
-                sub_y + 4.0,
+                pr[0] + 7.0,
+                pr[1] + 4.0,
                 8.0,
                 12.0,
                 b'<',
                 [0.95, 0.95, 0.95, 1.0],
             );
 
-            let next_hov = cursor_pos[0] >= next_rx
-                && cursor_pos[0] <= next_rx + btn_w
-                && cursor_pos[1] >= sub_y
-                && cursor_pos[1] <= sub_y + btn_h;
+            let next_hov = Self::is_rect_hovered(cursor_pos, nr[0], nr[1], nr[2], nr[3]);
             let next_col = if next_hov {
                 [0.35, 0.35, 0.40, 1.0]
             } else {
                 [0.22, 0.22, 0.25, 1.0]
             };
-            mesh.add_quad(next_rx, sub_y, btn_w, btn_h, white_uv, next_col);
+            mesh.add_quad(nr[0], nr[1], nr[2], nr[3], white_uv, next_col);
             Self::draw_char(
                 mesh,
-                next_rx + 7.0,
-                sub_y + 4.0,
+                nr[0] + 7.0,
+                nr[1] + 4.0,
                 8.0,
                 12.0,
                 b'>',
@@ -6139,7 +6487,7 @@ impl UiBuilder {
             let count_text = format!("({} of {})", params.recipe_index + 1, params.total_recipes);
             Self::draw_string(
                 mesh,
-                next_rx + 30.0,
+                nr[0] + 30.0,
                 sub_y + 4.0,
                 &count_text,
                 8.0,
@@ -6175,10 +6523,7 @@ impl UiBuilder {
         );
 
         // 3. Recipe Content Box
-        let box_x = mx + 20.0;
-        let box_y = my + 76.0;
-        let box_w = modal_w - 40.0;
-        let box_h = modal_h - 96.0;
+        let [box_x, box_y, box_w, box_h] = layout.content_box;
         mesh.add_quad(
             box_x,
             box_y,
@@ -6212,11 +6557,7 @@ impl UiBuilder {
                     [1.0, 1.0, 1.0, 1.0],
                 );
 
-                if cursor_pos[0] >= ped_x
-                    && cursor_pos[0] <= ped_x + ped_size
-                    && cursor_pos[1] >= ped_y
-                    && cursor_pos[1] <= ped_y + ped_size
-                {
+                if Self::is_rect_hovered(cursor_pos, ped_x, ped_y, ped_size, ped_size) {
                     mesh.add_quad(
                         ped_x - 2.0,
                         ped_y - 2.0,
@@ -6352,60 +6693,75 @@ impl UiBuilder {
                 [0.55, 0.70, 0.85, 1.0],
             );
         } else {
-            let slot_size = Self::SLOT_SIZE;
-            let slot_gap = Self::SLOT_GAP;
-            let grid_start_x = box_x + 28.0;
-            let grid_start_y = box_y + 24.0;
-
             // 3x3 Input Grid
-            for gy in 0..3 {
-                for gx in 0..3 {
-                    let idx = gy * 3 + gx;
-                    let sx = grid_start_x + (gx as f32) * (slot_size + slot_gap);
-                    let sy = grid_start_y + (gy as f32) * (slot_size + slot_gap);
+            for (idx, r) in layout.input_slots.iter().enumerate() {
+                let sx = r[0];
+                let sy = r[1];
+                let slot_size = r[2];
+                let is_missing = params.missing_slots[idx];
 
-                    mesh.add_quad(sx, sy, slot_size, slot_size, slot_uv, [1.0, 1.0, 1.0, 0.95]);
+                if is_missing {
+                    mesh.add_quad(
+                        sx - 2.0,
+                        sy - 2.0,
+                        slot_size + 4.0,
+                        slot_size + 4.0,
+                        white_uv,
+                        [0.95, 0.22, 0.22, 0.95],
+                    );
+                }
 
-                    if let Some(ing_id) = params.recipe.inputs[idx] {
-                        if let Some(def) = registry.get(ing_id) {
-                            let icon_uv = TextureAtlas::get_uv_bounds(def.icon_tile as u16);
-                            let pad = 6.0;
+                let slot_tint = if is_missing {
+                    [1.0, 0.72, 0.72, 0.95]
+                } else {
+                    [1.0, 1.0, 1.0, 0.95]
+                };
+                mesh.add_quad(sx, sy, slot_size, slot_size, slot_uv, slot_tint);
+
+                if let Some(ing_id) = params.recipe.inputs[idx] {
+                    if let Some(def) = registry.get(ing_id) {
+                        let icon_uv = TextureAtlas::get_uv_bounds(def.icon_tile as u16);
+                        let pad = 6.0;
+                        mesh.add_quad(
+                            sx + pad,
+                            sy + pad,
+                            slot_size - pad * 2.0,
+                            slot_size - pad * 2.0,
+                            icon_uv,
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+
+                        if is_missing {
                             mesh.add_quad(
-                                sx + pad,
-                                sy + pad,
-                                slot_size - pad * 2.0,
-                                slot_size - pad * 2.0,
-                                icon_uv,
+                                sx,
+                                sy,
+                                slot_size,
+                                slot_size,
+                                white_uv,
+                                [0.90, 0.15, 0.15, 0.30],
+                            );
+                        }
+
+                        if Self::is_rect_hovered(cursor_pos, sx, sy, slot_size, slot_size) {
+                            mesh.add_quad(
+                                sx - 2.0,
+                                sy - 2.0,
+                                slot_size + 4.0,
+                                slot_size + 4.0,
+                                highlight_uv,
                                 [1.0, 1.0, 1.0, 1.0],
                             );
-
-                            if cursor_pos[0] >= sx
-                                && cursor_pos[0] <= sx + slot_size
-                                && cursor_pos[1] >= sy
-                                && cursor_pos[1] <= sy + slot_size
-                            {
-                                mesh.add_quad(
-                                    sx - 2.0,
-                                    sy - 2.0,
-                                    slot_size + 4.0,
-                                    slot_size + 4.0,
-                                    highlight_uv,
-                                    [1.0, 1.0, 1.0, 1.0],
-                                );
-                                *hovered_item_name = Some(def.display_name);
-                            }
+                            *hovered_item_name = Some(def.display_name);
                         }
                     }
                 }
             }
 
             // Arrow ===>
-            let arrow_x = grid_start_x + 3.0 * (slot_size + slot_gap) + 24.0;
-            let arrow_y = grid_start_y + (slot_size + slot_gap) * 1.5 - 6.0;
             Self::draw_string(
                 mesh,
-                arrow_x,
-                arrow_y,
+                layout.arrow_pos[0],
+                layout.arrow_pos[1],
                 "===>",
                 10.0,
                 14.0,
@@ -6414,9 +6770,7 @@ impl UiBuilder {
             );
 
             // Output Slot
-            let out_x = arrow_x + 64.0;
-            let out_y = grid_start_y + (slot_size + slot_gap) * 1.5 - 28.0;
-            let out_size = 56.0;
+            let [out_x, out_y, out_size, _] = layout.output_slot;
             mesh.add_quad(
                 out_x,
                 out_y,
@@ -6441,11 +6795,7 @@ impl UiBuilder {
                     );
                     Self::draw_stack_number(mesh, out_x, out_y, out_size, out_slot.count);
 
-                    if cursor_pos[0] >= out_x
-                        && cursor_pos[0] <= out_x + out_size
-                        && cursor_pos[1] >= out_y
-                        && cursor_pos[1] <= out_y + out_size
-                    {
+                    if Self::is_rect_hovered(cursor_pos, out_x, out_y, out_size, out_size) {
                         mesh.add_quad(
                             out_x - 2.0,
                             out_y - 2.0,
@@ -6459,16 +6809,96 @@ impl UiBuilder {
                 }
             }
 
-            // Recipe Name at bottom of box
+            // Crafting Assist Button (when visible)
+            if params.assist_availability.is_visible() {
+                let ab = layout.assist_btn;
+                let hov = Self::is_rect_hovered(cursor_pos, ab[0], ab[1], ab[2], ab[3]);
+                let (border_col, fill_col, text_col, label, tooltip): (
+                    [f32; 4],
+                    [f32; 4],
+                    [f32; 4],
+                    String,
+                    &'static str,
+                ) = match params.assist_availability {
+                    CraftingAssistAvailability::Ready { max_sets } => {
+                        let lbl = if max_sets <= 1 {
+                            "[+] Move Items".to_string()
+                        } else {
+                            format!("[+] Move (Max {}x)", max_sets)
+                        };
+                        let border = if hov {
+                            [0.96, 0.82, 0.30, 1.0]
+                        } else {
+                            [0.35, 0.85, 0.45, 1.0]
+                        };
+                        let fill = if hov {
+                            [0.20, 0.48, 0.28, 1.0]
+                        } else {
+                            [0.14, 0.36, 0.20, 0.96]
+                        };
+                        (
+                            border,
+                            fill,
+                            [0.96, 1.0, 0.96, 1.0],
+                            lbl,
+                            "Click: Move 1x | Shift+Click: Move Max",
+                        )
+                    }
+                    CraftingAssistAvailability::MissingIngredients => (
+                        [0.62, 0.25, 0.28, 0.90],
+                        [0.24, 0.14, 0.16, 0.92],
+                        [0.92, 0.65, 0.65, 0.95],
+                        "Missing Items".to_string(),
+                        "Missing highlighted ingredients",
+                    ),
+                    CraftingAssistAvailability::WrongStation(msg) => (
+                        [0.35, 0.38, 0.44, 0.85],
+                        [0.16, 0.17, 0.20, 0.90],
+                        [0.72, 0.76, 0.82, 0.90],
+                        msg.to_string(),
+                        msg,
+                    ),
+                    CraftingAssistAvailability::Hidden => unreachable!(),
+                };
+
+                mesh.add_quad(
+                    ab[0] - 1.5,
+                    ab[1] - 1.5,
+                    ab[2] + 3.0,
+                    ab[3] + 3.0,
+                    white_uv,
+                    border_col,
+                );
+                mesh.add_quad(ab[0], ab[1], ab[2], ab[3], white_uv, fill_col);
+
+                let cw = 7.2;
+                let ch = 11.0;
+                let sp = 0.5;
+                let lw = Self::string_width(&label, cw, sp);
+                let lx = ab[0] + (ab[2] - lw) * 0.5;
+                let ly = ab[1] + (ab[3] - ch) * 0.5;
+                Self::draw_string(mesh, lx, ly, &label, cw, ch, sp, text_col);
+
+                if hov {
+                    *hovered_item_name = Some(tooltip);
+                }
+            }
+
+            // Footer: status warning if present, otherwise recipe name
+            let (footer_text, footer_col) = if let Some(status) = params.status_message {
+                (status, [1.0, 0.55, 0.35, 1.0])
+            } else {
+                (params.recipe.name, [0.70, 0.70, 0.75, 1.0])
+            };
             Self::draw_string(
                 mesh,
                 box_x + 20.0,
                 box_y + box_h - 22.0,
-                params.recipe.name,
+                footer_text,
                 8.0,
                 12.0,
                 0.5,
-                [0.70, 0.70, 0.75, 1.0],
+                footer_col,
             );
         }
     }
@@ -7676,27 +8106,45 @@ impl UiBuilder {
         }
     }
 
-    /// Draws a compact controller glyph legend bar for JEI Recipe (`LT`) / Usage (`RT`) and Quick-Transfer (`North`) in inventory screens.
+    /// Draws a compact controller glyph legend bar for Recipe Browser tabs/inspection and Recipe Modal actions.
     pub fn draw_jei_controller_footer(
         mesh: &mut UiMesh,
         screen_w: f32,
         screen_h: f32,
         glyph_family: ControllerFamily,
+        recipe_modal_open: bool,
     ) {
         let white_uv = TextureAtlas::get_uv_bounds(Self::WHITE_TILE);
-        let bar_w = 340.0;
+        let items: [(GamepadButton, &str); 4] = if recipe_modal_open {
+            [
+                (GamepadButton::LeftBumper, "Variant"),
+                (GamepadButton::South, "Select/1x"),
+                (GamepadButton::North, "Max Fill"),
+                (GamepadButton::East, "Close"),
+            ]
+        } else {
+            [
+                (GamepadButton::LeftBumper, "Tabs"),
+                (GamepadButton::LeftTrigger, "Recipe"),
+                (GamepadButton::RightTrigger, "Uses"),
+                (GamepadButton::North, "Quick Move"),
+            ]
+        };
+
+        let mut content_w = 20.0;
+        for (i, &(_, label)) in items.iter().enumerate() {
+            content_w += 21.0 + Self::string_width(label, 7.5, 0.7);
+            if i + 1 < items.len() {
+                content_w += 12.0;
+            }
+        }
+        let bar_w = content_w.max(340.0);
         let bar_h = 26.0;
         let bx = (screen_w - bar_w) * 0.5;
         let by = screen_h - bar_h - 8.0;
         mesh.add_quad(bx, by, bar_w, bar_h, white_uv, [0.06, 0.08, 0.13, 0.86]);
 
-        let items = [
-            (GamepadButton::LeftTrigger, "Recipe"),
-            (GamepadButton::RightTrigger, "Uses"),
-            (GamepadButton::North, "Quick Move"),
-            (GamepadButton::West, "Half"),
-        ];
-        let mut x = bx + 10.0;
+        let mut x = bx + (bar_w - (content_w - 20.0)) * 0.5;
         for (btn, label) in items {
             Self::draw_gamepad_glyph(mesh, x, by + 4.0, 18.0, glyph_family, btn, [1.0; 4]);
             x += 21.0;
@@ -14882,6 +15330,8 @@ mod tests {
             total_pages: 1,
             search_query: &jei_q,
             search_focused: true,
+            active_tab: ItemCategory::Tools,
+            search_active: true,
         };
         let mut hovered = None;
         UiBuilder::draw_jei_panel(
@@ -14923,6 +15373,10 @@ mod tests {
             recipe_index: 0,
             total_recipes: 1,
             is_usage_mode: false,
+            can_go_back: false,
+            assist_availability: CraftingAssistAvailability::Ready { max_sets: 1 },
+            missing_slots: [false; 9],
+            status_message: None,
         };
         let mut hovered = None;
         UiBuilder::draw_recipe_modal(
@@ -14954,6 +15408,10 @@ mod tests {
             recipe_index: 0,
             total_recipes: 1,
             is_usage_mode: false,
+            can_go_back: false,
+            assist_availability: CraftingAssistAvailability::Hidden,
+            missing_slots: [false; 9],
+            status_message: None,
         };
         let mut hovered = None;
         UiBuilder::draw_recipe_modal(
@@ -14967,6 +15425,234 @@ mod tests {
         );
         assert!(mesh.indices.len() > 0);
         assert!(mesh.vertices.len() > 0);
+    }
+
+    #[test]
+    fn test_recipe_browser_9_tabs_layout_hit_test_and_tooltips() {
+        let registry = ItemRegistry::new();
+        let catalog = registry.catalog_items(ItemCategory::Building, "");
+        let empty_q = blockgame_core::TextInputState::new(64);
+        let params = JeiParams {
+            catalog_items: &catalog,
+            page: 0,
+            total_pages: 2,
+            search_query: &empty_q,
+            search_focused: false,
+            active_tab: ItemCategory::Building,
+            search_active: false,
+        };
+
+        // Check bounds across standard & scaled logical viewport dimensions (1.0x, 1.25x, 1.5x)
+        for &(w, h) in &[(1280.0, 720.0), (1024.0, 576.0), (853.0, 480.0)] {
+            let layout = UiBuilder::recipe_browser_layout(w, h);
+            assert_eq!(layout.panel_w, 260.0);
+            assert!(layout.panel_bounds[1] >= 0.0);
+            assert!(layout.panel_bounds[1] + layout.panel_bounds[3] <= h);
+            assert!(layout.panel_bounds[0] + layout.panel_bounds[2] <= w);
+
+            // All 9 tabs fit strictly within [grid_start[0], grid_start[0] + panel_w] and do not overlap
+            let left = layout.grid_start[0];
+            let right = left + layout.panel_w;
+            for i in 0..9 {
+                let r = layout.tab_rects[i];
+                assert!(r[0] >= left && r[0] + r[2] <= right);
+                if i + 1 < 9 {
+                    let next = layout.tab_rects[i + 1];
+                    assert!(r[0] + r[2] < next[0]);
+                }
+            }
+        }
+
+        // At 1280x720 (1.0x scale), panel stays clear of centered 9-slot inventory
+        let layout_720 = UiBuilder::recipe_browser_layout(1280.0, 720.0);
+        let inv_w = 9.0 * UiBuilder::SLOT_SIZE + 8.0 * UiBuilder::SLOT_GAP;
+        let inv_right = (1280.0 + inv_w) * 0.5;
+        assert!(layout_720.panel_bounds[0] > inv_right);
+
+        // Hit-test & hover tooltip for every tab
+        for (i, tab) in ItemCategory::ALL_TABS.iter().enumerate() {
+            let r = layout_720.tab_rects[i];
+            let cx = r[0] + r[2] * 0.5;
+            let cy = r[1] + r[3] * 0.5;
+            assert_eq!(
+                UiBuilder::hit_test_recipe_browser(1280.0, 720.0, cx, cy),
+                Some(RecipeBrowserHit::Tab(*tab))
+            );
+            let mut mesh = UiMesh::new();
+            let mut hovered = None;
+            UiBuilder::draw_jei_panel(&mut mesh, 1280.0, 720.0, &params, [cx, cy], &registry, &mut hovered);
+            assert_eq!(hovered, Some(tab.label()));
+        }
+
+        // Hit-test prev, next, search bar, and item slots
+        assert_eq!(
+            UiBuilder::hit_test_recipe_browser(
+                1280.0,
+                720.0,
+                layout_720.prev_btn[0] + 4.0,
+                layout_720.prev_btn[1] + 4.0,
+            ),
+            Some(RecipeBrowserHit::PrevPage)
+        );
+        assert_eq!(
+            UiBuilder::hit_test_recipe_browser(
+                1280.0,
+                720.0,
+                layout_720.next_btn[0] + 4.0,
+                layout_720.next_btn[1] + 4.0,
+            ),
+            Some(RecipeBrowserHit::NextPage)
+        );
+        assert_eq!(
+            UiBuilder::hit_test_recipe_browser(
+                1280.0,
+                720.0,
+                layout_720.search_rect[0] + 10.0,
+                layout_720.search_rect[1] + 10.0,
+            ),
+            Some(RecipeBrowserHit::SearchBar)
+        );
+        assert_eq!(
+            UiBuilder::hit_test_recipe_browser(
+                1280.0,
+                720.0,
+                layout_720.slot_rects[7][0] + 10.0,
+                layout_720.slot_rects[7][1] + 10.0,
+            ),
+            Some(RecipeBrowserHit::ItemSlot(7))
+        );
+        assert_eq!(
+            UiBuilder::hit_test_recipe_browser(1280.0, 720.0, 50.0, 50.0),
+            None
+        );
+    }
+
+    #[test]
+    fn test_recipe_modal_hit_test_and_assist_visual_states() {
+        let registry = ItemRegistry::new();
+        let display_recipe = blockgame_core::crafting::DisplayRecipe {
+            name: "Diamond Pickaxe",
+            category: blockgame_core::crafting::RecipeCategory::Crafting3x3,
+            inputs: [
+                Some(ItemId::DIAMOND),
+                Some(ItemId::DIAMOND),
+                Some(ItemId::DIAMOND),
+                None,
+                Some(ItemId::STICK),
+                None,
+                None,
+                Some(ItemId::STICK),
+                None,
+            ],
+            output: ItemSlot::new(ItemId::DIAMOND_PICKAXE, 1),
+        };
+
+        let layout = UiBuilder::recipe_modal_layout(1280.0, 720.0);
+
+        // Hit-test < Back (respects can_go_back flag)
+        let bx = layout.back_btn[0] + 10.0;
+        let by = layout.back_btn[1] + 10.0;
+        assert_eq!(
+            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, bx, by, true, 2, false, true),
+            RecipeModalHit::Back
+        );
+        assert_eq!(
+            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, bx, by, false, 2, false, true),
+            RecipeModalHit::Inside
+        );
+
+        // Hit-test < / > variant buttons (respects total_recipes > 1)
+        assert_eq!(
+            UiBuilder::hit_test_recipe_modal(
+                1280.0,
+                720.0,
+                layout.prev_btn[0] + 5.0,
+                layout.prev_btn[1] + 5.0,
+                false,
+                2,
+                false,
+                true,
+            ),
+            RecipeModalHit::PrevVariant
+        );
+        assert_eq!(
+            UiBuilder::hit_test_recipe_modal(
+                1280.0,
+                720.0,
+                layout.next_btn[0] + 5.0,
+                layout.next_btn[1] + 5.0,
+                false,
+                1,
+                false,
+                true,
+            ),
+            RecipeModalHit::Inside
+        );
+
+        // Hit-test Assist button (respects assist_visible & !is_world_gen)
+        let ax = layout.assist_btn[0] + 20.0;
+        let ay = layout.assist_btn[1] + 10.0;
+        assert_eq!(
+            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, ax, ay, false, 1, false, true),
+            RecipeModalHit::AssistButton
+        );
+        assert_eq!(
+            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, ax, ay, false, 1, false, false),
+            RecipeModalHit::Inside
+        );
+        assert_eq!(
+            UiBuilder::hit_test_recipe_modal(1280.0, 720.0, ax, ay, false, 1, true, true),
+            RecipeModalHit::Inside
+        );
+
+        // Render geometry compares across Ready, MissingIngredients + red highlights, WrongStation, Hidden
+        let render_case = |avail: CraftingAssistAvailability, missing: [bool; 9], can_back: bool, cursor: [f32; 2]| {
+            let mut mesh = UiMesh::new();
+            let mut hovered = None;
+            let params = RecipeModalParams {
+                target_item: ItemId::DIAMOND_PICKAXE,
+                recipe: &display_recipe,
+                recipe_index: 0,
+                total_recipes: 2,
+                is_usage_mode: false,
+                can_go_back: can_back,
+                assist_availability: avail,
+                missing_slots: missing,
+                status_message: None,
+            };
+            UiBuilder::draw_recipe_modal(&mut mesh, 1280.0, 720.0, &params, cursor, &registry, &mut hovered);
+            (mesh.vertices.len(), hovered)
+        };
+
+        let (v_hidden, _) = render_case(CraftingAssistAvailability::Hidden, [false; 9], false, [0.0, 0.0]);
+        let (v_ready, hov_ready) = render_case(CraftingAssistAvailability::Ready { max_sets: 3 }, [false; 9], true, [ax, ay]);
+        let (v_missing, hov_missing) = render_case(
+            CraftingAssistAvailability::MissingIngredients,
+            [false, false, true, false, false, false, false, true, false],
+            false,
+            [ax, ay],
+        );
+        let (v_wrong, hov_wrong) = render_case(
+            CraftingAssistAvailability::WrongStation("Needs Crafting Table"),
+            [false; 9],
+            false,
+            [ax, ay],
+        );
+
+        assert!(v_ready > v_hidden);
+        assert!(v_missing > v_hidden);
+        assert!(v_wrong > v_hidden);
+        assert_eq!(hov_ready, Some("Click: Move 1x | Shift+Click: Move Max"));
+        assert_eq!(hov_missing, Some("Missing highlighted ingredients"));
+        assert_eq!(hov_wrong, Some("Needs Crafting Table"));
+
+        // Controller footer renders both modes cleanly
+        let mut foot_browse = UiMesh::new();
+        let mut foot_modal = UiMesh::new();
+        UiBuilder::draw_jei_controller_footer(&mut foot_browse, 1280.0, 720.0, ControllerFamily::Xbox, false);
+        UiBuilder::draw_jei_controller_footer(&mut foot_modal, 1280.0, 720.0, ControllerFamily::Xbox, true);
+        assert!(foot_browse.indices.len() > 0);
+        assert!(foot_modal.indices.len() > 0);
     }
 
     #[test]

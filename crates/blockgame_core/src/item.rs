@@ -853,9 +853,434 @@ impl ArmorEquipment {
                 }
             }
         }
-        any_broke
+    any_broke
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ItemCategory {
+    #[default]
+    All,
+    Building,
+    Tools,
+    Combat,
+    Food,
+    Fishing,
+    Storage,
+    Power,
+    Materials,
+}
+
+impl ItemCategory {
+    pub const ALL_TABS: [Self; 9] = [
+        Self::All,
+        Self::Building,
+        Self::Tools,
+        Self::Combat,
+        Self::Food,
+        Self::Fishing,
+        Self::Storage,
+        Self::Power,
+        Self::Materials,
+    ];
+
+    pub const CONCRETE_TABS: [Self; 8] = [
+        Self::Building,
+        Self::Tools,
+        Self::Combat,
+        Self::Food,
+        Self::Fishing,
+        Self::Storage,
+        Self::Power,
+        Self::Materials,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Building => "Building",
+            Self::Tools => "Tools",
+            Self::Combat => "Combat",
+            Self::Food => "Food",
+            Self::Fishing => "Fishing",
+            Self::Storage => "Storage",
+            Self::Power => "Power",
+            Self::Materials => "Materials",
+        }
+    }
+
+    #[inline]
+    pub const fn icon_item(self) -> ItemId {
+        match self {
+            Self::All => ItemId::CRAFTING_TABLE,
+            Self::Building => ItemId::BRICKS,
+            Self::Tools => ItemId::IRON_PICKAXE,
+            Self::Combat => ItemId::IRON_SWORD,
+            Self::Food => ItemId::BREAD,
+            Self::Fishing => ItemId::IRON_FISHING_ROD,
+            Self::Storage => ItemId::CHEST,
+            Self::Power => ItemId::POWER_CORE,
+            Self::Materials => ItemId::IRON_INGOT,
+        }
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Building => 1,
+            Self::Tools => 2,
+            Self::Combat => 3,
+            Self::Food => 4,
+            Self::Fishing => 5,
+            Self::Storage => 6,
+            Self::Power => 7,
+            Self::Materials => 8,
+        }
+    }
+
+    #[inline]
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        if idx < Self::ALL_TABS.len() {
+            Some(Self::ALL_TABS[idx])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn next(self) -> Self {
+        Self::ALL_TABS[(self.index() + 1) % Self::ALL_TABS.len()]
+    }
+
+    #[inline]
+    pub const fn prev(self) -> Self {
+        let len = Self::ALL_TABS.len();
+        Self::ALL_TABS[(self.index() + len - 1) % len]
+    }
+}
+
+pub const CURATED_CATALOG: &[(ItemCategory, &[ItemId])] = &[
+    (
+        ItemCategory::Building,
+        &[
+            ItemId::GRASS,
+            ItemId::DIRT,
+            ItemId::PODZOL,
+            ItemId::MYCELIUM,
+            ItemId::SAND,
+            ItemId::RED_SAND,
+            ItemId::GRAVEL,
+            ItemId::CLAY,
+            ItemId::SNOW_BLOCK,
+            ItemId::ICE,
+            ItemId::STONE,
+            ItemId::COBBLESTONE,
+            ItemId::MOSSY_COBBLESTONE,
+            ItemId::DEEPSTONE,
+            ItemId::DEEPSTONE_COBBLESTONE,
+            ItemId::MOSSY_DEEPSTONE_COBBLESTONE,
+            ItemId::DRIPSTONE,
+            ItemId::OBSIDIAN,
+            ItemId::WOOD_LOG,
+            ItemId::PLANKS,
+            ItemId::LEAVES,
+            ItemId::BIRCH_LOG,
+            ItemId::BIRCH_PLANKS,
+            ItemId::BIRCH_LEAVES,
+            ItemId::SPRUCE_LOG,
+            ItemId::SPRUCE_PLANKS,
+            ItemId::SPRUCE_LEAVES,
+            ItemId::ACACIA_LOG,
+            ItemId::ACACIA_PLANKS,
+            ItemId::ACACIA_LEAVES,
+            ItemId::JUNGLE_LOG,
+            ItemId::JUNGLE_PLANKS,
+            ItemId::JUNGLE_LEAVES,
+            ItemId::DARK_OAK_LOG,
+            ItemId::DARK_OAK_PLANKS,
+            ItemId::DARK_OAK_LEAVES,
+            ItemId::TALL_GRASS,
+            ItemId::SEAGRASS,
+            ItemId::LILY_PAD,
+            ItemId::CACTUS,
+            ItemId::POPPY,
+            ItemId::DANDELION,
+            ItemId::BLUE_ORCHID,
+            ItemId::ALLIUM,
+            ItemId::ORANGE_TULIP,
+            ItemId::PINK_TULIP,
+            ItemId::OXEYE_DAISY,
+            ItemId::RED_MUSHROOM_BLOCK,
+            ItemId::BROWN_MUSHROOM_BLOCK,
+            ItemId::MUSHROOM_STEM,
+            ItemId::SANDSTONE,
+            ItemId::TERRACOTTA,
+            ItemId::BRICKS,
+            ItemId::PRISMARINE,
+            ItemId::CORAL_BLOCK,
+            ItemId::TUBE_CORAL_BLOCK,
+            ItemId::TEMPLE_STONE,
+            ItemId::TEMPLE_SANDSTONE,
+            ItemId::TEMPLE_ICE_BRICK,
+            ItemId::TEMPLE_MOSS_BRICK,
+            ItemId::TEMPLE_OBSIDIAN,
+            ItemId::GLASS,
+            ItemId::OAK_STAIRS,
+            ItemId::COBBLESTONE_STAIRS,
+            ItemId::BRICK_STAIRS,
+            ItemId::OAK_FENCE,
+            ItemId::OAK_DOOR,
+            ItemId::WHITE_WOOL,
+            ItemId::RED_WOOL,
+            ItemId::ORANGE_WOOL,
+            ItemId::YELLOW_WOOL,
+            ItemId::LIME_WOOL,
+            ItemId::GREEN_WOOL,
+            ItemId::CYAN_WOOL,
+            ItemId::BLUE_WOOL,
+            ItemId::PURPLE_WOOL,
+            ItemId::PINK_WOOL,
+            ItemId::BROWN_WOOL,
+            ItemId::GRAY_WOOL,
+            ItemId::BLACK_WOOL,
+            ItemId::TORCH,
+            ItemId::JACK_O_LANTERN,
+            ItemId::SEA_LANTERN,
+            ItemId::GLOW_CRYSTAL,
+            ItemId::TEMPLE_BRAZIER,
+            ItemId::BED,
+            ItemId::CRAFTING_TABLE,
+            ItemId::FURNACE,
+        ],
+    ),
+    (
+        ItemCategory::Tools,
+        &[
+            ItemId::WOODEN_PICKAXE,
+            ItemId::STONE_PICKAXE,
+            ItemId::COPPER_PICKAXE,
+            ItemId::IRON_PICKAXE,
+            ItemId::GOLD_PICKAXE,
+            ItemId::DIAMOND_PICKAXE,
+            ItemId::WOODEN_AXE,
+            ItemId::STONE_AXE,
+            ItemId::COPPER_AXE,
+            ItemId::IRON_AXE,
+            ItemId::GOLD_AXE,
+            ItemId::DIAMOND_AXE,
+            ItemId::WOODEN_SHOVEL,
+            ItemId::STONE_SHOVEL,
+            ItemId::COPPER_SHOVEL,
+            ItemId::IRON_SHOVEL,
+            ItemId::GOLD_SHOVEL,
+            ItemId::DIAMOND_SHOVEL,
+            ItemId::WOODEN_HOE,
+            ItemId::STONE_HOE,
+            ItemId::COPPER_HOE,
+            ItemId::IRON_HOE,
+            ItemId::GOLD_HOE,
+            ItemId::DIAMOND_HOE,
+            ItemId::BUCKET,
+            ItemId::WATER_BUCKET,
+            ItemId::LAVA_BUCKET,
+            ItemId::MINERS_LANTERN,
+        ],
+    ),
+    (
+        ItemCategory::Combat,
+        &[
+            ItemId::WOODEN_SWORD,
+            ItemId::STONE_SWORD,
+            ItemId::COPPER_SWORD,
+            ItemId::IRON_SWORD,
+            ItemId::GOLD_SWORD,
+            ItemId::DIAMOND_SWORD,
+            ItemId::VANGUARD_BLADE,
+            ItemId::SUNBLADE,
+            ItemId::FROSTBLADE,
+            ItemId::VERDANT_GREATBLADE,
+            ItemId::SHADOWFANG_BLADE,
+            ItemId::BOW,
+            ItemId::ARROW,
+            ItemId::LEATHER_HELMET,
+            ItemId::LEATHER_CHESTPLATE,
+            ItemId::LEATHER_LEGGINGS,
+            ItemId::LEATHER_BOOTS,
+            ItemId::IRON_HELMET,
+            ItemId::IRON_CHESTPLATE,
+            ItemId::IRON_LEGGINGS,
+            ItemId::IRON_BOOTS,
+            ItemId::GOLD_HELMET,
+            ItemId::GOLD_CHESTPLATE,
+            ItemId::GOLD_LEGGINGS,
+            ItemId::GOLD_BOOTS,
+            ItemId::DIAMOND_HELMET,
+            ItemId::DIAMOND_CHESTPLATE,
+            ItemId::DIAMOND_LEGGINGS,
+            ItemId::DIAMOND_BOOTS,
+            ItemId::PHARAOH_CROWN,
+            ItemId::GLACIAL_CHESTPLATE,
+            ItemId::GOLEM_GREAVES,
+            ItemId::LICH_BOOTS,
+        ],
+    ),
+    (
+        ItemCategory::Food,
+        &[
+            ItemId::COOKING_POT,
+            ItemId::WHEAT_SEEDS,
+            ItemId::TOMATO_SEEDS,
+            ItemId::MELON_SEEDS,
+            ItemId::PUMPKIN_SEEDS,
+            ItemId::COMPOST,
+            ItemId::BONE_FERTILIZER,
+            ItemId::WHEAT,
+            ItemId::SUGAR_CANE,
+            ItemId::SUGAR,
+            ItemId::EGG,
+            ItemId::MILK_BUCKET,
+            ItemId::CARROT,
+            ItemId::POTATO,
+            ItemId::TOMATO,
+            ItemId::APPLE,
+            ItemId::MELON_SLICE,
+            ItemId::MELON,
+            ItemId::PUMPKIN,
+            ItemId::RAW_BEEF,
+            ItemId::RAW_PORKCHOP,
+            ItemId::RAW_CHICKEN,
+            ItemId::RAW_MUTTON,
+            ItemId::BREAD,
+            ItemId::BAKED_POTATO,
+            ItemId::COOKED_STEAK,
+            ItemId::COOKED_PORKCHOP,
+            ItemId::COOKED_CHICKEN,
+            ItemId::COOKED_MUTTON,
+            ItemId::COOKIE,
+            ItemId::PUMPKIN_PIE,
+            ItemId::COOKED_FISH,
+            ItemId::COOKED_SALMON,
+            ItemId::SUSHI_ROLL,
+            ItemId::FISH_STEW,
+            ItemId::TOMATO_SOUP,
+            ItemId::VEGETABLE_STEW,
+            ItemId::HEARTY_MEAT_STEW,
+            ItemId::OMELETTE,
+            ItemId::FRUIT_SALAD,
+            ItemId::SWEET_CAKE,
+            ItemId::HERBAL_TEA,
+            ItemId::GOLDEN_APPLE_PIE,
+            ItemId::ROYAL_FEAST,
+            ItemId::SPICED_ELIXIR,
+            ItemId::ROTTEN_FLESH,
+        ],
+    ),
+    (
+        ItemCategory::Fishing,
+        &[
+            ItemId::WOODEN_FISHING_ROD,
+            ItemId::COPPER_FISHING_ROD,
+            ItemId::IRON_FISHING_ROD,
+            ItemId::DIAMOND_FISHING_ROD,
+            ItemId::BRAIDED_LINE,
+            ItemId::FLUOROCARBON_LINE,
+            ItemId::TITANIUM_LINE,
+            ItemId::CORK_BOBBER,
+            ItemId::SPINNER_LURE,
+            ItemId::BARBED_HOOK,
+            ItemId::TREASURE_LURE,
+            ItemId::MASTER_ANGLER_LURE,
+            ItemId::FISHING_BAIT,
+            ItemId::RAW_CARP,
+            ItemId::RAW_SARDINE,
+            ItemId::RAW_PERCH,
+            ItemId::RAW_TROUT,
+            ItemId::RAW_BASS,
+            ItemId::RAW_SALMON,
+            ItemId::RAW_CATFISH,
+            ItemId::PUFFERFISH,
+            ItemId::RAW_TUNA,
+            ItemId::GOLDEN_KOI,
+        ],
+    ),
+    (
+        ItemCategory::Storage,
+        &[
+            ItemId::CHEST,
+            ItemId::IRON_CHEST,
+            ItemId::GOLD_CHEST,
+            ItemId::DIAMOND_CHEST,
+            ItemId::STORAGE_TERMINAL,
+            ItemId::STORAGE_CABLE,
+            ItemId::LEATHER_BACKPACK,
+            ItemId::IRON_BACKPACK,
+            ItemId::DIAMOND_BACKPACK,
+        ],
+    ),
+    (
+        ItemCategory::Power,
+        &[
+            ItemId::COPPER_WIRE,
+            ItemId::POWER_CORE,
+            ItemId::COPPER_CABLE,
+            ItemId::GOLD_CABLE,
+            ItemId::DIAMOND_CABLE,
+            ItemId::COAL_GENERATOR,
+            ItemId::SOLAR_PANEL,
+            ItemId::ADVANCED_SOLAR_PANEL,
+            ItemId::WIND_TURBINE,
+            ItemId::BATTERY_BOX,
+            ItemId::ADVANCED_BATTERY_BOX,
+            ItemId::QUANTUM_BATTERY_BOX,
+            ItemId::ELECTRIC_FURNACE,
+            ItemId::ELECTRIC_LAMP,
+        ],
+    ),
+    (
+        ItemCategory::Materials,
+        &[
+            ItemId::COAL_ORE,
+            ItemId::COPPER_ORE,
+            ItemId::IRON_ORE,
+            ItemId::GOLD_ORE,
+            ItemId::DIAMOND_ORE,
+            ItemId::COAL,
+            ItemId::RAW_COPPER,
+            ItemId::RAW_IRON,
+            ItemId::RAW_GOLD,
+            ItemId::COPPER_INGOT,
+            ItemId::IRON_INGOT,
+            ItemId::GOLD_INGOT,
+            ItemId::DIAMOND,
+            ItemId::BRICK,
+            ItemId::STICK,
+            ItemId::STRING,
+            ItemId::FEATHER,
+            ItemId::LEATHER,
+            ItemId::BONE,
+            ItemId::WHITE_DYE,
+            ItemId::RED_DYE,
+            ItemId::ORANGE_DYE,
+            ItemId::YELLOW_DYE,
+            ItemId::LIME_DYE,
+            ItemId::GREEN_DYE,
+            ItemId::CYAN_DYE,
+            ItemId::BLUE_DYE,
+            ItemId::PURPLE_DYE,
+            ItemId::PINK_DYE,
+            ItemId::BROWN_DYE,
+            ItemId::GRAY_DYE,
+            ItemId::BLACK_DYE,
+            ItemId::GOLD_COIN,
+            ItemId::SUN_CORE,
+            ItemId::FROST_HEART,
+            ItemId::ANCIENT_VINE_CORE,
+            ItemId::SOUL_PHYLACTERY,
+        ],
+    ),
+];
 
 pub struct ItemRegistry {
     items: Vec<Option<ItemDef>>,
@@ -939,6 +1364,58 @@ impl ItemRegistry {
     /// Returns all registered items in definition order.
     pub fn all_items(&self) -> Vec<&ItemDef> {
         self.items.iter().filter_map(|d| d.as_ref()).collect()
+    }
+
+    /// Returns the primary category tab for `id`.
+    pub fn category_of(&self, id: ItemId) -> ItemCategory {
+        for &(cat, items) in CURATED_CATALOG {
+            if items.contains(&id) {
+                return cat;
+            }
+        }
+        ItemCategory::Materials
+    }
+
+    /// Returns ordered `ItemId`s for the Recipe Browser catalog.
+    /// When `search_query` is non-empty, searches globally across all items in curated order,
+    /// overriding `tab`. When `search_query` is empty and `tab == ItemCategory::All`, returns all
+    /// concrete categories concatenated in tab order.
+    pub fn catalog_items(&self, tab: ItemCategory, search_query: &str) -> Vec<ItemId> {
+        let search_lower = search_query.trim().to_lowercase();
+        let global = !search_lower.is_empty() || tab == ItemCategory::All;
+        let mut result = Vec::new();
+
+        for &(cat, items) in CURATED_CATALOG {
+            if !global && cat != tab {
+                continue;
+            }
+            for &id in items {
+                if let Some(def) = self.get(id) {
+                    if search_lower.is_empty()
+                        || def.display_name.to_lowercase().contains(&search_lower)
+                    {
+                        result.push(id);
+                    }
+                }
+            }
+        }
+
+        // Safety fallback for any dynamically registered test items not listed in CURATED_CATALOG.
+        if global || tab == ItemCategory::Materials {
+            for def in self.all_items() {
+                let in_curated = CURATED_CATALOG
+                    .iter()
+                    .any(|&(_, items)| items.contains(&def.id));
+                if !in_curated
+                    && (search_lower.is_empty()
+                        || def.display_name.to_lowercase().contains(&search_lower))
+                {
+                    result.push(def.id);
+                }
+            }
+        }
+
+        result
     }
 
     fn register_default_items(&mut self) {
@@ -3406,5 +3883,117 @@ mod tests {
         let broke = armor.damage_armor(8.0, &registry);
         assert!(!broke);
         assert_eq!(armor.slots[ArmorSlot::Helmet.index()].durability, 361);
+    }
+
+    #[test]
+    fn test_curated_catalog_covers_all_registered_items_uniquely() {
+        let registry = ItemRegistry::new();
+        let all_registered: std::collections::HashSet<ItemId> =
+            registry.all_items().into_iter().map(|d| d.id).collect();
+
+        let mut seen = std::collections::HashSet::new();
+        let mut concat = Vec::new();
+        for &cat in &ItemCategory::CONCRETE_TABS {
+            let tab_items = registry.catalog_items(cat, "");
+            assert!(!tab_items.is_empty(), "Tab {:?} should not be empty", cat);
+            for &id in &tab_items {
+                assert!(
+                    seen.insert(id),
+                    "Duplicate ItemId {:?} found in curated catalog",
+                    id
+                );
+                assert_eq!(registry.category_of(id), cat);
+            }
+            concat.extend(tab_items);
+        }
+
+        assert_eq!(seen.len(), all_registered.len());
+        assert_eq!(seen, all_registered);
+
+        let all_tab = registry.catalog_items(ItemCategory::All, "");
+        assert_eq!(all_tab, concat);
+
+        // Borderline placements
+        assert_eq!(registry.category_of(ItemId::COOKING_POT), ItemCategory::Food);
+        assert_eq!(registry.category_of(ItemId::MILK_BUCKET), ItemCategory::Food);
+        assert_eq!(registry.category_of(ItemId::COOKED_FISH), ItemCategory::Food);
+        assert_eq!(registry.category_of(ItemId::SUSHI_ROLL), ItemCategory::Food);
+        assert_eq!(registry.category_of(ItemId::FISH_STEW), ItemCategory::Food);
+        assert_eq!(registry.category_of(ItemId::CRAFTING_TABLE), ItemCategory::Building);
+        assert_eq!(registry.category_of(ItemId::FURNACE), ItemCategory::Building);
+
+        // Tools ordering: grouped by tool type then tier (Wood -> Diamond)
+        let tools = registry.catalog_items(ItemCategory::Tools, "");
+        assert_eq!(
+            &tools[0..6],
+            &[
+                ItemId::WOODEN_PICKAXE,
+                ItemId::STONE_PICKAXE,
+                ItemId::COPPER_PICKAXE,
+                ItemId::IRON_PICKAXE,
+                ItemId::GOLD_PICKAXE,
+                ItemId::DIAMOND_PICKAXE,
+            ]
+        );
+        assert_eq!(tools[6], ItemId::WOODEN_AXE);
+        assert_eq!(tools[12], ItemId::WOODEN_SHOVEL);
+        assert_eq!(tools[18], ItemId::WOODEN_HOE);
+
+        // Storage ordering: chests by tier -> terminal/cable -> backpacks by tier
+        let storage = registry.catalog_items(ItemCategory::Storage, "");
+        assert_eq!(
+            storage,
+            vec![
+                ItemId::CHEST,
+                ItemId::IRON_CHEST,
+                ItemId::GOLD_CHEST,
+                ItemId::DIAMOND_CHEST,
+                ItemId::STORAGE_TERMINAL,
+                ItemId::STORAGE_CABLE,
+                ItemId::LEATHER_BACKPACK,
+                ItemId::IRON_BACKPACK,
+                ItemId::DIAMOND_BACKPACK,
+            ]
+        );
+
+        // Building ordering: wood sets grouped by species (Log, Planks, Leaves)
+        let building = registry.catalog_items(ItemCategory::Building, "");
+        let oak_idx = building.iter().position(|&id| id == ItemId::WOOD_LOG).unwrap();
+        assert_eq!(
+            &building[oak_idx..oak_idx + 6],
+            &[
+                ItemId::WOOD_LOG,
+                ItemId::PLANKS,
+                ItemId::LEAVES,
+                ItemId::BIRCH_LOG,
+                ItemId::BIRCH_PLANKS,
+                ItemId::BIRCH_LEAVES,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_catalog_global_search_overrides_active_tab() {
+        let registry = ItemRegistry::new();
+
+        // Searching while on Food tab still matches Pickaxes globally in curated order
+        let search_results = registry.catalog_items(ItemCategory::Food, "pickaxe");
+        assert_eq!(
+            search_results,
+            vec![
+                ItemId::WOODEN_PICKAXE,
+                ItemId::STONE_PICKAXE,
+                ItemId::COPPER_PICKAXE,
+                ItemId::IRON_PICKAXE,
+                ItemId::GOLD_PICKAXE,
+                ItemId::DIAMOND_PICKAXE,
+            ]
+        );
+
+        // Clearing search returns to Food tab items only
+        let food_only = registry.catalog_items(ItemCategory::Food, "   ");
+        assert!(!food_only.contains(&ItemId::DIAMOND_PICKAXE));
+        assert!(food_only.contains(&ItemId::COOKING_POT));
+        assert!(food_only.contains(&ItemId::BREAD));
     }
 }

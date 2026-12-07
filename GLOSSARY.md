@@ -239,3 +239,13 @@ _Avoid_: Inspector tool, audit wand, log stick
 **Rollback**:
 A reversible admin operation that reverts recorded Block Log changes (both blocks and container contents) within a specified radius and time window, optionally filtered to a single player.
 _Avoid_: Rewind, restore, world revert
+
+### Crafting & Recipe Discovery
+
+**Recipe Browser**:
+The tabbed, searchable right-side item catalog and recipe/usage inspector displayed alongside inventory and station screens.
+_Avoid_: JEI, item lookup, item index
+
+**Crafting Assist**:
+The one-click ingredient transfer that moves matching items from the player's inventory into an active Crafting Grid or Cooking Pot while highlighting missing ingredients.
+_Avoid_: Auto-craft, recipe fill, JEI plus

@@ -25,15 +25,16 @@
 
 | Input | Action |
 | :--- | :--- |
-| `E` | Open / close 2x2 inventory & crafting screen (also shows Armor slots and JEI-style recipe sidebar) |
+| `E` | Open / close 2x2 inventory & crafting screen (also shows Armor slots and the 9-tab **Recipe Browser**) |
 | `B` | Open / close your portable **Backpack** (opens the backpack in your active hotbar slot or first backpack in inventory) |
 | `K` | Open / close the **Skills & Milestones** menu (view levels 1–1000, perks, and milestone unlocks) |
 | `J` | Open / close the **Achievements** screen (also accessible from the Main Menu and Pause Menu) |
-| `Left Click` (in UI) | Pick up / place full item stack |
-| `Right Click` (in UI) | Pick up half stack / place single item (or clear search bar in Storage Terminal / JEI) |
+| `Left Click` (in UI) | Pick up / place full item stack, switch **Recipe Browser** tabs (`All`, `Building`, `Tools`, `Combat`, `Food`, `Fishing`, `Storage`, `Power`, `Materials`), or use `< Back` when drilling through sub-ingredients |
+| `Right Click` (in UI) | Pick up half stack / place single item (or clear search bar in Storage Terminal / **Recipe Browser**) |
 | `Shift + Left Click` | Quick-transfer stack between inventory, hotbar, chests, backpacks, storage terminals, or furnaces |
-| `R` (hovering an item in UI) | Show crafting/smelting **Recipes** that produce that item |
-| `U` (hovering an item in UI) | Show **Usages** for that item in recipes |
+| `R` (hovering an item in UI) | Open **Recipe Browser** popup for recipes producing that item (supports global search across all tabs) |
+| `U` (hovering an item in UI) | Open **Recipe Browser** popup for recipes using that item |
+| `[+]` **Crafting Assist** (in Recipe popup) | `Left Click` moves 1 set of ingredients (`Shift + Left Click` moves max sets) from inventory into your active 2x2 Crafting Grid, 3x3 Crafting Table, or Cooking Pot; missing slots highlight in red |
 
 ## Multiplayer & Menus
 

@@ -32,7 +32,9 @@ pub use pipeline::{
 };
 pub use ui::{
     CharacterCreatorLayout, CharacterCreatorTab, CharacterCreatorUiState, FishingHudPhase,
-    FishingHudState, ShopUiAction, ShopUiTab, UiBuilder, UiMesh, UiPipeline, UiRect, UiVertex,
+    FishingHudState, JeiParams, RecipeBrowserHit, RecipeBrowserLayout, RecipeModalHit,
+    RecipeModalLayout, RecipeModalParams, ShopUiAction, ShopUiTab, UiBuilder, UiMesh, UiPipeline,
+    UiRect, UiVertex,
 };
 pub use wireframe::{
     build_claim_border_vertices, claim_border_color, claim_transition_notice, ClaimBorderPipeline,

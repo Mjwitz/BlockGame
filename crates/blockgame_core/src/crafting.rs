@@ -418,6 +418,27 @@ pub struct DisplayRecipe {
     pub output: ItemSlot,
 }
 
+impl DisplayRecipe {
+    /// Display grid indices forming the top-left 2x2 quadrant of the 3x3 display layout.
+    pub const TOP_LEFT_2X2: [usize; 4] = [0, 1, 3, 4];
+
+    /// Extracts the ordered non-empty ingredient `ItemId`s for a Cooking Pot display recipe.
+    pub fn cooking_pot_inputs(&self) -> Vec<ItemId> {
+        let mut out = Vec::with_capacity(4);
+        for &idx in &Self::TOP_LEFT_2X2 {
+            if let Some(id) = self.inputs[idx] {
+                out.push(id);
+            }
+        }
+        if out.is_empty() {
+            for id in self.inputs.iter().flatten().copied().take(4) {
+                out.push(id);
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Recipe {
     Shapeless {
@@ -471,12 +492,15 @@ impl Recipe {
                 output,
             } => {
                 let mut grid = [None; 9];
-                for (i, &inp) in inputs.iter().take(9).enumerate() {
-                    grid[i] = Some(inp);
-                }
                 let category = if inputs.len() <= 4 {
+                    for (i, &inp) in inputs.iter().enumerate() {
+                        grid[DisplayRecipe::TOP_LEFT_2X2[i]] = Some(inp);
+                    }
                     RecipeCategory::Crafting2x2
                 } else {
+                    for (i, &inp) in inputs.iter().take(9).enumerate() {
+                        grid[i] = Some(inp);
+                    }
                     RecipeCategory::Crafting3x3
                 };
                 DisplayRecipe {
@@ -534,7 +558,7 @@ impl Recipe {
             } => {
                 let mut grid = [None; 9];
                 for (i, &inp) in inputs.iter().take(4).enumerate() {
-                    grid[i] = Some(inp);
+                    grid[DisplayRecipe::TOP_LEFT_2X2[i]] = Some(inp);
                 }
                 DisplayRecipe {
                     name,

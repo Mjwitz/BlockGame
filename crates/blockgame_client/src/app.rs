@@ -6,10 +6,15 @@ use std::time::Instant;
 use blockgame_core::{
     block::{BlockId, BlockRegistry},
     crafting::{CraftingGrid, CraftingManager},
-    item::{Inventory, ItemId, ItemRegistry, ItemSlot},
+    item::{Inventory, ItemCategory, ItemId, ItemRegistry, ItemSlot},
     physics::PlayerPhysics,
     player::PlayerStats,
     raycast::{raycast_voxel_with_water, RaycastHit},
+    recipe_browser::{
+        evaluate_assist, pick_initial_recipe_index, transfer_to_cooking_pot,
+        transfer_to_crafting_grid, CraftingAssistEvaluation, RecipeBrowserStation,
+        RecipeModalEntry, RecipeModalState, StationTargetRef, TransferError,
+    },
     save::{
         delete_saved_world, list_saved_worlds, load_world_from_dir, parse_or_hash_seed,
         save_world_to_dir, unique_world_folder_name, SavedPlayerState, WorldMetadata,
@@ -24,8 +29,8 @@ use blockgame_render::{
     camera::{Camera, CameraUniform},
     claim_transition_notice, create_depth_texture,
     ui::{AdminUiClickAction, AdminUiHitbox, ChatAction, ChatActionHitbox, LinkConfirmModalHitboxes},
-    ClaimBorderPipeline, DayNightCycle, UiBuilder, UiMesh, UiPipeline, VoxelPipeline,
-    WireframePipeline,
+    ClaimBorderPipeline, DayNightCycle, RecipeBrowserHit, RecipeModalHit, UiBuilder, UiMesh,
+    UiPipeline, VoxelPipeline, WireframePipeline,
 };
 use glam::{IVec3, Vec3};
 use winit::{
@@ -38,13 +43,6 @@ use winit::{
 };
 
 use crate::world_manager::WorldManager;
-
-#[derive(Debug, Clone)]
-pub struct JeiRecipeModalState {
-    pub target_item: ItemId,
-    pub is_usage_mode: bool,
-    pub recipe_index: usize,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatLinkModalState {
@@ -327,8 +325,9 @@ pub struct AppState {
     pub modifiers: winit::keyboard::ModifiersState,
     pub jei_search_text: blockgame_core::TextInputState,
     pub jei_search_focused: bool,
+    pub jei_active_tab: ItemCategory,
     pub jei_page: usize,
-    pub jei_recipe_modal: Option<JeiRecipeModalState>,
+    pub recipe_modal: RecipeModalState,
     pub cursor_held: ItemSlot,
     pub cursor_pos: [f32; 2],
     pub ui_pipeline: UiPipeline,
@@ -1106,7 +1105,7 @@ impl AppState {
         self.storage_search_focused = false;
         self.active_backpack_id = None;
         self.backpacks = blockgame_core::storage::BackpackRegistry::default();
-        self.jei_recipe_modal = None;
+        self.recipe_modal.close();
         self.jei_search_focused = false;
         self.cursor_held = ItemSlot::EMPTY;
         self.mouse_left_down = false;
@@ -1345,7 +1344,7 @@ impl AppState {
         self.storage_search_focused = false;
         self.active_backpack_id = None;
         self.backpacks = blockgame_core::storage::BackpackRegistry::default();
-        self.jei_recipe_modal = None;
+        self.recipe_modal.close();
         self.jei_search_focused = false;
         self.cursor_held = ItemSlot::EMPTY;
         self.mouse_left_down = false;
@@ -1427,7 +1426,7 @@ impl AppState {
         self.active_storage_terminal_pos = None;
         self.storage_search_focused = false;
         self.active_backpack_id = None;
-        self.jei_recipe_modal = None;
+        self.recipe_modal.close();
         self.jei_search_focused = false;
         self.cursor_held = ItemSlot::EMPTY;
         self.mouse_left_down = false;
@@ -1818,8 +1817,9 @@ impl ApplicationHandler for BlockGameApp {
             modifiers: winit::keyboard::ModifiersState::empty(),
             jei_search_text: blockgame_core::TextInputState::new(64),
             jei_search_focused: false,
+            jei_active_tab: ItemCategory::All,
             jei_page: 0,
-            jei_recipe_modal: None,
+            recipe_modal: RecipeModalState::new(),
             cursor_held: ItemSlot::EMPTY,
             cursor_pos: [width as f32 * 0.5, height as f32 * 0.5],
             ui_pipeline,
@@ -3393,6 +3393,8 @@ impl BlockGameApp {
                                         blockgame_render::ShopUiAction::Close => {
                                             state.active_shop_snapshot = None;
                                             state.inventory_open = false;
+                                            state.recipe_modal.close();
+                                            state.jei_search_focused = false;
                                             state.shop_status_message.clear();
                                             state.mouse_captured = true;
                                             let _ = state
@@ -3600,7 +3602,7 @@ impl BlockGameApp {
                             }
                             return;
                         }
-                        if state.jei_recipe_modal.is_some() {
+                        if state.recipe_modal.is_open() {
                             handle_recipe_modal_click(state, is_right);
                             return;
                         }
@@ -6041,48 +6043,30 @@ impl BlockGameApp {
                     return;
                 }
 
-                // Recipe Modal key navigation (Esc / E to close, Left / Right to cycle)
-                if state.jei_recipe_modal.is_some() && state.inventory_open {
+                // Recipe Modal key navigation (Esc / E to close, Backspace to go back, Left / Right to cycle)
+                if state.recipe_modal.is_open() && state.inventory_open {
                     if pressed {
-                        if key == KeyCode::Escape || key == KeyCode::KeyE {
-                            state.jei_recipe_modal = None;
+                        if key == KeyCode::Escape || key == state.settings.keybinds.inventory {
+                            state.recipe_modal.close();
+                            return;
+                        }
+                        if key == KeyCode::Backspace {
+                            if !state.recipe_modal.go_back() {
+                                state.recipe_modal.close();
+                            }
                             return;
                         }
                         if key == KeyCode::ArrowLeft {
-                            if let Some(m) = &mut state.jei_recipe_modal {
-                                let total = if m.is_usage_mode {
-                                    state
-                                        .crafting_manager
-                                        .get_recipes_using_input(m.target_item)
-                                        .len()
-                                } else {
-                                    state
-                                        .crafting_manager
-                                        .get_recipes_for_output(m.target_item)
-                                        .len()
-                                };
-                                if total > 1 {
-                                    m.recipe_index = (m.recipe_index + total - 1) % total;
-                                }
+                            if let Some(entry) = state.recipe_modal.current {
+                                let total = resolve_modal_recipes(state, &entry).len();
+                                state.recipe_modal.cycle_prev(total);
                             }
                             return;
                         }
                         if key == KeyCode::ArrowRight {
-                            if let Some(m) = &mut state.jei_recipe_modal {
-                                let total = if m.is_usage_mode {
-                                    state
-                                        .crafting_manager
-                                        .get_recipes_using_input(m.target_item)
-                                        .len()
-                                } else {
-                                    state
-                                        .crafting_manager
-                                        .get_recipes_for_output(m.target_item)
-                                        .len()
-                                };
-                                if total > 1 {
-                                    m.recipe_index = (m.recipe_index + 1) % total;
-                                }
+                            if let Some(entry) = state.recipe_modal.current {
+                                let total = resolve_modal_recipes(state, &entry).len();
+                                state.recipe_modal.cycle_next(total);
                             }
                             return;
                         }
@@ -6196,7 +6180,7 @@ impl BlockGameApp {
                     state.active_storage_terminal_pos = None;
                     state.storage_search_focused = false;
                     state.active_backpack_id = None;
-                    state.jei_recipe_modal = None;
+                    state.recipe_modal.close();
                     state.jei_search_focused = false;
                     if state.inventory_open {
                         let grid_items: Vec<_> =
@@ -6269,11 +6253,12 @@ impl BlockGameApp {
                             if pressed && state.inventory_open && !state.jei_search_focused =>
                         {
                             if let Some(id) = find_hovered_item(state) {
-                                state.jei_recipe_modal = Some(JeiRecipeModalState {
-                                    target_item: id,
-                                    is_usage_mode: false,
-                                    recipe_index: 0,
-                                });
+                                open_recipe_modal_for_item(
+                                    state,
+                                    id,
+                                    false,
+                                    state.recipe_modal.is_open(),
+                                );
                                 return;
                             }
                         }
@@ -6281,11 +6266,12 @@ impl BlockGameApp {
                             if pressed && state.inventory_open && !state.jei_search_focused =>
                         {
                             if let Some(id) = find_hovered_item(state) {
-                                state.jei_recipe_modal = Some(JeiRecipeModalState {
-                                    target_item: id,
-                                    is_usage_mode: true,
-                                    recipe_index: 0,
-                                });
+                                open_recipe_modal_for_item(
+                                    state,
+                                    id,
+                                    true,
+                                    state.recipe_modal.is_open(),
+                                );
                                 return;
                             }
                         }
@@ -6348,6 +6334,8 @@ impl BlockGameApp {
                                     }
                                 }
                                 state.inventory_open = false;
+                                state.recipe_modal.close();
+                                state.jei_search_focused = false;
                                 state.mouse_captured = true;
                                 let _ = state
                                     .window
@@ -6392,6 +6380,8 @@ impl BlockGameApp {
                                 }
                                 state.active_backpack_id = None;
                                 state.inventory_open = false;
+                                state.recipe_modal.close();
+                                state.jei_search_focused = false;
                                 state.mouse_captured = true;
                                 let _ = state
                                     .window
@@ -7327,6 +7317,8 @@ impl BlockGameApp {
                         if !state.death_handled {
                             state.death_handled = true;
                             state.inventory_open = false;
+                            state.recipe_modal.close();
+                            state.jei_search_focused = false;
                             state.skills_open = false;
                             state.mouse_left_down = false;
                             state.break_progress = 0.0;
@@ -8724,6 +8716,8 @@ impl BlockGameApp {
                         if dist_sq > 36.0 {
                             state.active_furnace_pos = None;
                             state.inventory_open = false;
+                            state.recipe_modal.close();
+                            state.jei_search_focused = false;
                             state.mouse_captured = true;
                             let _ = state
                                 .window
@@ -8739,6 +8733,8 @@ impl BlockGameApp {
                         if dist_sq > 36.0 {
                             state.active_chest_pos = None;
                             state.inventory_open = false;
+                            state.recipe_modal.close();
+                            state.jei_search_focused = false;
                             state.mouse_captured = true;
                             let _ = state
                                 .window
@@ -8771,21 +8767,11 @@ impl BlockGameApp {
                                 ui_cursor,
                             );
                         } else if state.inventory_open {
-                        // 1. Prepare JEI Item Index Catalog & Filter
-                        let search_lower = state.jei_search_text.text().trim().to_lowercase();
-                        let catalog: Vec<ItemId> = state
+                        // 1. Prepare Recipe Browser Catalog & Tab Filter
+                        let search_active = !state.jei_search_text.text().trim().is_empty();
+                        let catalog = state
                             .item_registry
-                            .all_items()
-                            .into_iter()
-                            .filter(|def| {
-                                if search_lower.is_empty() {
-                                    true
-                                } else {
-                                    def.display_name.to_lowercase().contains(&search_lower)
-                                }
-                            })
-                            .map(|def| def.id)
-                            .collect();
+                            .catalog_items(state.jei_active_tab, state.jei_search_text.text());
                         let items_per_page = 6 * 8;
                         let total_pages =
                             ((catalog.len() + items_per_page - 1) / items_per_page).max(1);
@@ -8799,28 +8785,24 @@ impl BlockGameApp {
                             total_pages,
                             search_query: &state.jei_search_text,
                             search_focused: state.jei_search_focused,
+                            active_tab: state.jei_active_tab,
+                            search_active,
                         };
 
-                        // 2. Prepare Recipe Modal State if active
+                        // 2. Prepare Recipe Modal State & Crafting Assist Evaluation if active
                         let display_recipe_storage: Option<blockgame_core::crafting::DisplayRecipe>;
                         let mut modal_params: Option<blockgame_render::ui::RecipeModalParams> =
                             None;
-                        if let Some(m) = &state.jei_recipe_modal {
-                            let recipes = if m.is_usage_mode {
-                                state
-                                    .crafting_manager
-                                    .get_recipes_using_input(m.target_item)
-                            } else {
-                                state.crafting_manager.get_recipes_for_output(m.target_item)
-                            };
+                        if let Some(entry) = state.recipe_modal.current {
+                            let recipes = resolve_modal_recipes(state, &entry);
                             let total_rec = recipes.len();
                             if total_rec > 0 {
-                                let clamped_idx = m.recipe_index.min(total_rec - 1);
+                                let clamped_idx = entry.recipe_index.min(total_rec - 1);
                                 display_recipe_storage = Some(recipes[clamped_idx].clone());
                             } else {
                                 let item_name = state
                                     .item_registry
-                                    .get(m.target_item)
+                                    .get(entry.target_item)
                                     .map(|d| d.display_name)
                                     .unwrap_or("Item");
                                 display_recipe_storage =
@@ -8829,16 +8811,21 @@ impl BlockGameApp {
                                         category:
                                             blockgame_core::crafting::RecipeCategory::WorldGen,
                                         inputs: [None; 9],
-                                        output: ItemSlot::new(m.target_item, 1),
+                                        output: ItemSlot::new(entry.target_item, 1),
                                     });
                             }
                             if let Some(ref disp) = display_recipe_storage {
+                                let eval = evaluate_recipe_for_state(state, disp);
                                 modal_params = Some(blockgame_render::ui::RecipeModalParams {
-                                    target_item: m.target_item,
+                                    target_item: entry.target_item,
                                     recipe: disp,
-                                    recipe_index: m.recipe_index.min(total_rec.max(1) - 1),
+                                    recipe_index: entry.recipe_index.min(total_rec.max(1) - 1),
                                     total_recipes: total_rec.max(1),
-                                    is_usage_mode: m.is_usage_mode,
+                                    is_usage_mode: entry.is_usage_mode,
+                                    can_go_back: state.recipe_modal.can_go_back(),
+                                    assist_availability: eval.availability,
+                                    missing_slots: eval.missing_slots,
+                                    status_message: state.recipe_modal.status_message.as_deref(),
                                 });
                             }
                         }
@@ -9759,6 +9746,7 @@ impl BlockGameApp {
                         screen_w,
                         screen_h,
                         glyph_family,
+                        state.recipe_modal.is_open(),
                     );
                 }
 
@@ -10647,11 +10635,21 @@ impl BlockGameApp {
                             } else {
                                 state.chat_scroll = state.chat_scroll.saturating_sub(1);
                             }
-                        } else if state.screen == AppScreen::InGame && state.inventory_open {
+                        } else if state.screen == AppScreen::InGame
+                            && state.inventory_open
+                            && !state.recipe_modal.is_open()
+                        {
+                            let total_items = state
+                                .item_registry
+                                .catalog_items(state.jei_active_tab, state.jei_search_text.text())
+                                .len();
+                            let per_page = UiBuilder::JEI_COLS * UiBuilder::JEI_ROWS;
+                            let total_pages = ((total_items + per_page - 1) / per_page).max(1);
                             if up {
                                 state.jei_page = state.jei_page.saturating_sub(1);
                             } else {
-                                state.jei_page = state.jei_page.saturating_add(1);
+                                state.jei_page =
+                                    (state.jei_page + 1).min(total_pages.saturating_sub(1));
                             }
                         }
                     }
@@ -10707,30 +10705,81 @@ impl BlockGameApp {
                                     (state.achievements_category + count - 1) % count
                                 };
                                 state.achievements_scroll = 0;
-                            } else if state.active_chest_pos.is_some() {
-                                state.chest_page = if forward {
-                                    state.chest_page + 1
-                                } else {
-                                    state.chest_page.saturating_sub(1)
-                                };
-                            } else if state.active_backpack_id.is_some() {
-                                state.backpack_page = if forward {
-                                    state.backpack_page + 1
-                                } else {
-                                    state.backpack_page.saturating_sub(1)
-                                };
-                            } else if state.active_storage_terminal_pos.is_some() {
-                                state.storage_page = if forward {
-                                    state.storage_page + 1
-                                } else {
-                                    state.storage_page.saturating_sub(1)
-                                };
+                            } else if state.inventory_open && state.recipe_modal.is_open() {
+                                if let Some(entry) = state.recipe_modal.current {
+                                    let total = if entry.is_usage_mode {
+                                        state
+                                            .crafting_manager
+                                            .get_recipes_using_input(entry.target_item)
+                                            .len()
+                                    } else {
+                                        state
+                                            .crafting_manager
+                                            .get_recipes_for_output(entry.target_item)
+                                            .len()
+                                    };
+                                    if forward {
+                                        state.recipe_modal.cycle_next(total);
+                                    } else {
+                                        state.recipe_modal.cycle_prev(total);
+                                    }
+                                }
                             } else if state.inventory_open {
-                                state.jei_page = if forward {
-                                    state.jei_page + 1
+                                let chest_multi = state.active_chest_pos.is_some_and(|pos| {
+                                    let wg = state.world_manager.world().lock().unwrap();
+                                    wg.get_chest(pos).is_some_and(|c| c.len() > 27)
+                                });
+                                let bp_multi = state.active_backpack_id.is_some_and(|bp_id| {
+                                    state
+                                        .backpacks
+                                        .get(bp_id)
+                                        .is_some_and(|b| b.slots.len() > 27)
+                                });
+                                let storage_multi =
+                                    state.active_storage_terminal_pos.is_some_and(|term_pos| {
+                                        let wg = state.world_manager.world().lock().unwrap();
+                                        let info = blockgame_core::storage::collect_storage_network(
+                                            &wg, term_pos,
+                                        );
+                                        let items = blockgame_core::storage::list_network_items(
+                                            &wg,
+                                            &info.chests,
+                                            state.storage_search_text.text(),
+                                            state.storage_sort_mode,
+                                            &state.item_registry,
+                                        );
+                                        items.len() > 27
+                                    });
+
+                                if chest_multi {
+                                    state.chest_page = if forward {
+                                        state.chest_page + 1
+                                    } else {
+                                        state.chest_page.saturating_sub(1)
+                                    };
+                                } else if bp_multi {
+                                    state.backpack_page = if forward {
+                                        state.backpack_page + 1
+                                    } else {
+                                        state.backpack_page.saturating_sub(1)
+                                    };
+                                } else if storage_multi {
+                                    state.storage_page = if forward {
+                                        state.storage_page + 1
+                                    } else {
+                                        state.storage_page.saturating_sub(1)
+                                    };
                                 } else {
-                                    state.jei_page.saturating_sub(1)
-                                };
+                                    state.jei_active_tab = if forward {
+                                        state.jei_active_tab.next()
+                                    } else {
+                                        state.jei_active_tab.prev()
+                                    };
+                                    state.jei_page = 0;
+                                    if !state.jei_search_text.text().is_empty() {
+                                        state.jei_search_text.clear();
+                                    }
+                                }
                             }
                         }
                         _ => {}
@@ -10773,18 +10822,30 @@ impl BlockGameApp {
             );
         }
         if out.ui_north_pressed {
+            let mut handled_by_modal = false;
             if let Some(state) = self.state.as_mut() {
-                let prev = state.shift_down;
-                state.shift_down = true;
-                self.dispatch_event(
-                    event_loop,
-                    InternalEvent::SyntheticMouse {
-                        button: MouseButton::Left,
-                        state: ElementState::Pressed,
-                    },
-                );
-                if let Some(s) = self.state.as_mut() {
-                    s.shift_down = prev;
+                if state.screen == AppScreen::InGame
+                    && state.inventory_open
+                    && state.recipe_modal.is_open()
+                {
+                    execute_recipe_modal_assist(state, true);
+                    handled_by_modal = true;
+                }
+            }
+            if !handled_by_modal {
+                if let Some(state) = self.state.as_mut() {
+                    let prev = state.shift_down;
+                    state.shift_down = true;
+                    self.dispatch_event(
+                        event_loop,
+                        InternalEvent::SyntheticMouse {
+                            button: MouseButton::Left,
+                            state: ElementState::Pressed,
+                        },
+                    );
+                    if let Some(s) = self.state.as_mut() {
+                        s.shift_down = prev;
+                    }
                 }
             }
         }
@@ -10949,6 +11010,41 @@ impl BlockGameApp {
                 }
             }
             AppScreen::InGame if state.inventory_open => {
+                if state.recipe_modal.is_open() {
+                    let modal_layout = UiBuilder::recipe_modal_layout(screen_w, screen_h);
+                    if state.recipe_modal.can_go_back() {
+                        rects.push(modal_layout.back_btn);
+                    }
+                    let mut total_recipes = 0usize;
+                    let mut is_world_gen = true;
+                    let mut assist_visible = false;
+                    if let Some(entry) = state.recipe_modal.current {
+                        let recipes = resolve_modal_recipes(state, &entry);
+                        total_recipes = recipes.len();
+                        if let Some(disp) =
+                            recipes.get(entry.recipe_index.min(total_recipes.saturating_sub(1)))
+                        {
+                            is_world_gen =
+                                disp.category == blockgame_core::crafting::RecipeCategory::WorldGen;
+                            assist_visible =
+                                evaluate_recipe_for_state(state, disp).availability.is_visible();
+                        }
+                    }
+                    if total_recipes > 1 {
+                        rects.push(modal_layout.prev_btn);
+                        rects.push(modal_layout.next_btn);
+                    }
+                    if !is_world_gen {
+                        rects.extend_from_slice(&modal_layout.input_slots);
+                        rects.push(modal_layout.output_slot);
+                        if assist_visible {
+                            rects.push(modal_layout.assist_btn);
+                        }
+                    }
+                    rects.push(modal_layout.close_btn);
+                    return rects;
+                }
+
                 // Main 36-slot player inventory + hotbar grid
                 let inv_w = 9.0 * UiBuilder::SLOT_SIZE + 8.0 * UiBuilder::SLOT_GAP;
                 let inv_x = (screen_w - inv_w) * 0.5;
@@ -10971,20 +11067,13 @@ impl BlockGameApp {
                         rects.push([x, y, UiBuilder::SLOT_SIZE, UiBuilder::SLOT_SIZE]);
                     }
                 }
-                // JEI sidebar slots on the right edge
-                let jei_w = (UiBuilder::JEI_COLS as f32) * UiBuilder::JEI_SLOT_SIZE
-                    + ((UiBuilder::JEI_COLS - 1) as f32) * UiBuilder::JEI_SLOT_GAP;
-                let jei_x = screen_w - jei_w - 20.0;
-                let jei_y = 92.0;
-                for row in 0..UiBuilder::JEI_ROWS {
-                    for col in 0..UiBuilder::JEI_COLS {
-                        let x = jei_x
-                            + (col as f32) * (UiBuilder::JEI_SLOT_SIZE + UiBuilder::JEI_SLOT_GAP);
-                        let y = jei_y
-                            + (row as f32) * (UiBuilder::JEI_SLOT_SIZE + UiBuilder::JEI_SLOT_GAP);
-                        rects.push([x, y, UiBuilder::JEI_SLOT_SIZE, UiBuilder::JEI_SLOT_SIZE]);
-                    }
-                }
+                // Recipe Browser tabs, pagination, grid slots, and search bar on the right edge
+                let rb_layout = UiBuilder::recipe_browser_layout(screen_w, screen_h);
+                rects.extend_from_slice(&rb_layout.tab_rects);
+                rects.push(rb_layout.prev_btn);
+                rects.push(rb_layout.next_btn);
+                rects.extend_from_slice(&rb_layout.slot_rects);
+                rects.push(rb_layout.search_rect);
             }
             _ => {}
         }
@@ -12406,111 +12495,279 @@ fn click_slot_raw(
     }
 }
 
+fn current_recipe_browser_station(state: &AppState) -> RecipeBrowserStation {
+    if state.active_cooking_pot_pos.is_some() {
+        RecipeBrowserStation::CookingPot
+    } else if state.active_furnace_pos.is_some()
+        || state.active_shop_snapshot.is_some()
+        || state.active_coal_gen_pos.is_some()
+        || state.active_battery_pos.is_some()
+        || state.active_electric_furnace_pos.is_some()
+        || state.active_storage_terminal_pos.is_some()
+        || state.active_backpack_id.is_some()
+        || state.active_chest_pos.is_some()
+    {
+        RecipeBrowserStation::None
+    } else if state.crafting_grid.width >= 3 && state.crafting_grid.height >= 3 {
+        RecipeBrowserStation::Crafting3x3
+    } else {
+        RecipeBrowserStation::Crafting2x2
+    }
+}
+
+fn resolve_modal_recipes(
+    state: &AppState,
+    entry: &RecipeModalEntry,
+) -> Vec<blockgame_core::crafting::DisplayRecipe> {
+    if entry.is_usage_mode {
+        state
+            .crafting_manager
+            .get_recipes_using_input(entry.target_item)
+    } else {
+        state
+            .crafting_manager
+            .get_recipes_for_output(entry.target_item)
+    }
+}
+
+fn evaluate_recipe_for_state(
+    state: &AppState,
+    recipe: &blockgame_core::crafting::DisplayRecipe,
+) -> CraftingAssistEvaluation {
+    let station = current_recipe_browser_station(state);
+    match station {
+        RecipeBrowserStation::CookingPot => {
+            let pot_snapshot = state.active_cooking_pot_pos.map(|pos| {
+                let world_guard = state.world_manager.world().lock().unwrap();
+                world_guard
+                    .get_cooking_pot(pos)
+                    .cloned()
+                    .unwrap_or_default()
+            });
+            let target = match pot_snapshot.as_ref() {
+                Some(pot) => StationTargetRef::CookingPot(pot),
+                None => StationTargetRef::None,
+            };
+            evaluate_assist(recipe, station, &state.inventory, target, &state.item_registry)
+        }
+        RecipeBrowserStation::Crafting2x2 | RecipeBrowserStation::Crafting3x3 => evaluate_assist(
+            recipe,
+            station,
+            &state.inventory,
+            StationTargetRef::CraftingGrid(&state.crafting_grid),
+            &state.item_registry,
+        ),
+        RecipeBrowserStation::None => evaluate_assist(
+            recipe,
+            station,
+            &state.inventory,
+            StationTargetRef::None,
+            &state.item_registry,
+        ),
+    }
+}
+
+fn open_recipe_modal_for_item(
+    state: &mut AppState,
+    target_item: ItemId,
+    is_usage_mode: bool,
+    push_history: bool,
+) {
+    let recipes = if is_usage_mode {
+        state.crafting_manager.get_recipes_using_input(target_item)
+    } else {
+        state.crafting_manager.get_recipes_for_output(target_item)
+    };
+    let station = current_recipe_browser_station(state);
+    let initial_idx = match station {
+        RecipeBrowserStation::CookingPot => {
+            let pot_snapshot = state.active_cooking_pot_pos.map(|pos| {
+                let world_guard = state.world_manager.world().lock().unwrap();
+                world_guard
+                    .get_cooking_pot(pos)
+                    .cloned()
+                    .unwrap_or_default()
+            });
+            let target = match pot_snapshot.as_ref() {
+                Some(pot) => StationTargetRef::CookingPot(pot),
+                None => StationTargetRef::None,
+            };
+            pick_initial_recipe_index(
+                &recipes,
+                station,
+                &state.inventory,
+                target,
+                &state.item_registry,
+            )
+        }
+        RecipeBrowserStation::Crafting2x2 | RecipeBrowserStation::Crafting3x3 => {
+            pick_initial_recipe_index(
+                &recipes,
+                station,
+                &state.inventory,
+                StationTargetRef::CraftingGrid(&state.crafting_grid),
+                &state.item_registry,
+            )
+        }
+        RecipeBrowserStation::None => 0,
+    };
+
+    if push_history {
+        state
+            .recipe_modal
+            .push_drilldown(target_item, is_usage_mode, initial_idx);
+    } else {
+        state
+            .recipe_modal
+            .open_root(target_item, is_usage_mode, initial_idx);
+    }
+}
+
+fn resolve_modal_display_recipe(
+    state: &AppState,
+    entry: &RecipeModalEntry,
+) -> (blockgame_core::crafting::DisplayRecipe, usize) {
+    let recipes = resolve_modal_recipes(state, entry);
+    let total_recipes = recipes.len();
+    let disp = if total_recipes > 0 {
+        let clamped_idx = entry.recipe_index.min(total_recipes - 1);
+        recipes[clamped_idx].clone()
+    } else {
+        let item_name = state
+            .item_registry
+            .get(entry.target_item)
+            .map(|d| d.display_name)
+            .unwrap_or("Item");
+        blockgame_core::crafting::DisplayRecipe {
+            name: item_name,
+            category: blockgame_core::crafting::RecipeCategory::WorldGen,
+            inputs: [None; 9],
+            output: ItemSlot::new(entry.target_item, 1),
+        }
+    };
+    (disp, total_recipes)
+}
+
+fn execute_recipe_modal_assist(state: &mut AppState, max_fill: bool) {
+    let Some(entry) = state.recipe_modal.current else {
+        return;
+    };
+    let (disp, _) = resolve_modal_display_recipe(state, &entry);
+    if disp.category == blockgame_core::crafting::RecipeCategory::WorldGen {
+        return;
+    }
+
+    let station = current_recipe_browser_station(state);
+    match station {
+        RecipeBrowserStation::Crafting2x2 | RecipeBrowserStation::Crafting3x3 => {
+            match transfer_to_crafting_grid(
+                &disp,
+                &mut state.inventory,
+                &mut state.crafting_grid,
+                &state.item_registry,
+                max_fill,
+            ) {
+                Ok(_) => {
+                    state.recipe_modal.close();
+                }
+                Err(TransferError::InventoryFull) => {
+                    state
+                        .recipe_modal
+                        .set_status(TransferError::InventoryFull.user_message());
+                }
+                Err(_) => {}
+            }
+        }
+        RecipeBrowserStation::CookingPot => {
+            if let Some(pot_pos) = state.active_cooking_pot_pos {
+                let res = {
+                    let mut world_guard = state.world_manager.world().lock().unwrap();
+                    let pot = world_guard.get_or_create_cooking_pot(pot_pos);
+                    transfer_to_cooking_pot(
+                        &disp,
+                        &mut state.inventory,
+                        pot,
+                        &state.item_registry,
+                        max_fill,
+                    )
+                    .map(|_| pot.clone())
+                };
+                match res {
+                    Ok(updated_pot) => {
+                        if let Some(client) = &mut state.mp_client {
+                            client.send(&blockgame_core::net::ClientPacket::CookingPotUpdate {
+                                pos: pot_pos,
+                                ingredients: updated_pot.ingredients,
+                                fuel: updated_pot.fuel,
+                                output: updated_pot.output,
+                                burn_time: updated_pot.burn_time_remaining,
+                                max_burn_time: updated_pot.max_burn_time,
+                                cook_progress: updated_pot.cook_progress,
+                            });
+                        }
+                        state.recipe_modal.close();
+                    }
+                    Err(TransferError::InventoryFull) => {
+                        state
+                            .recipe_modal
+                            .set_status(TransferError::InventoryFull.user_message());
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        RecipeBrowserStation::None => {}
+    }
+}
+
 fn handle_recipe_modal_click(state: &mut AppState, is_right_click: bool) -> bool {
-    let Some(modal) = state.jei_recipe_modal.clone() else {
+    let Some(entry) = state.recipe_modal.current else {
         return false;
     };
     let (screen_w, screen_h, [cx, cy]) = state.ui_metrics();
 
-    let modal_w = 460.0;
-    let modal_h = 340.0;
-    let mx = (screen_w - modal_w) * 0.5;
-    let my = (screen_h - modal_h) * 0.5;
+    let (disp, total_recipes) = resolve_modal_display_recipe(state, &entry);
+    let is_world_gen = disp.category == blockgame_core::crafting::RecipeCategory::WorldGen;
+    let eval = evaluate_recipe_for_state(state, &disp);
 
-    // Check if clicked outside modal: close modal!
-    if cx < mx || cx > mx + modal_w || cy < my || cy > my + modal_h {
-        state.jei_recipe_modal = None;
-        return true;
-    }
-
-    // Close button [X]
-    let close_size = 24.0;
-    let close_x = mx + modal_w - close_size - 6.0;
-    let close_y = my + 6.0;
-    if cx >= close_x && cx <= close_x + close_size && cy >= close_y && cy <= close_y + close_size {
-        state.jei_recipe_modal = None;
-        return true;
-    }
-
-    // Recipe cycle controls (< and >)
-    let recipes = if modal.is_usage_mode {
-        state
-            .crafting_manager
-            .get_recipes_using_input(modal.target_item)
-    } else {
-        state
-            .crafting_manager
-            .get_recipes_for_output(modal.target_item)
-    };
-    let total_recipes = recipes.len();
-
-    let sub_y = my + 44.0;
-    let btn_w = 22.0;
-    let btn_h = 20.0;
-    let prev_rx = mx + 20.0;
-    let next_rx = mx + 50.0;
-
-    if total_recipes > 1 {
-        if cx >= prev_rx && cx <= prev_rx + btn_w && cy >= sub_y && cy <= sub_y + btn_h {
-            if let Some(m) = &mut state.jei_recipe_modal {
-                m.recipe_index = (m.recipe_index + total_recipes - 1) % total_recipes;
-            }
-            return true;
+    match UiBuilder::hit_test_recipe_modal(
+        screen_w,
+        screen_h,
+        cx,
+        cy,
+        state.recipe_modal.can_go_back(),
+        total_recipes.max(1),
+        is_world_gen,
+        eval.availability.is_visible(),
+    ) {
+        RecipeModalHit::Outside | RecipeModalHit::Close => {
+            state.recipe_modal.close();
         }
-        if cx >= next_rx && cx <= next_rx + btn_w && cy >= sub_y && cy <= sub_y + btn_h {
-            if let Some(m) = &mut state.jei_recipe_modal {
-                m.recipe_index = (m.recipe_index + 1) % total_recipes;
-            }
-            return true;
+        RecipeModalHit::Back => {
+            state.recipe_modal.go_back();
         }
-    }
-
-    // Active recipe slots (3x3 ingredients & output)
-    if let Some(recipe) = recipes.get(modal.recipe_index) {
-        let box_x = mx + 20.0;
-        let box_y = my + 76.0;
-        let slot_size = UiBuilder::SLOT_SIZE;
-        let slot_gap = UiBuilder::SLOT_GAP;
-        let grid_start_x = box_x + 28.0;
-        let grid_start_y = box_y + 24.0;
-
-        // 3x3 Inputs
-        for gy in 0..3 {
-            for gx in 0..3 {
-                let idx = gy * 3 + gx;
-                let sx = grid_start_x + (gx as f32) * (slot_size + slot_gap);
-                let sy = grid_start_y + (gy as f32) * (slot_size + slot_gap);
-
-                if cx >= sx && cx <= sx + slot_size && cy >= sy && cy <= sy + slot_size {
-                    if let Some(ing_id) = recipe.inputs[idx] {
-                        state.jei_recipe_modal = Some(JeiRecipeModalState {
-                            target_item: ing_id,
-                            is_usage_mode: is_right_click,
-                            recipe_index: 0,
-                        });
-                    }
-                    return true;
-                }
+        RecipeModalHit::PrevVariant => {
+            state.recipe_modal.cycle_prev(total_recipes);
+        }
+        RecipeModalHit::NextVariant => {
+            state.recipe_modal.cycle_next(total_recipes);
+        }
+        RecipeModalHit::InputSlot(idx) => {
+            if let Some(ing_id) = disp.inputs[idx] {
+                open_recipe_modal_for_item(state, ing_id, is_right_click, true);
             }
         }
-
-        // Output Slot
-        let arrow_x = grid_start_x + 3.0 * (slot_size + slot_gap) + 24.0;
-        let out_x = arrow_x + 64.0;
-        let out_y = grid_start_y + (slot_size + slot_gap) * 1.5 - 28.0;
-        let out_size = 56.0;
-
-        if cx >= out_x && cx <= out_x + out_size && cy >= out_y && cy <= out_y + out_size {
-            let out_slot = recipe.output;
-            if !out_slot.is_empty() {
-                state.jei_recipe_modal = Some(JeiRecipeModalState {
-                    target_item: out_slot.item_id,
-                    is_usage_mode: is_right_click,
-                    recipe_index: 0,
-                });
+        RecipeModalHit::OutputSlot => {
+            if !disp.output.is_empty() {
+                open_recipe_modal_for_item(state, disp.output.item_id, is_right_click, true);
             }
-            return true;
         }
+        RecipeModalHit::AssistButton => {
+            if !is_right_click {
+                execute_recipe_modal_assist(state, state.shift_down);
+            }
+        }
+        RecipeModalHit::Inside => {}
     }
 
     true
@@ -12518,160 +12775,109 @@ fn handle_recipe_modal_click(state: &mut AppState, is_right_click: bool) -> bool
 
 fn handle_jei_panel_click(state: &mut AppState, is_right_click: bool) -> bool {
     let (screen_w, screen_h, [cx, cy]) = state.ui_metrics();
+    let Some(hit) = UiBuilder::hit_test_recipe_browser(screen_w, screen_h, cx, cy) else {
+        state.jei_search_focused = false;
+        return false;
+    };
 
-    let slot_size = UiBuilder::JEI_SLOT_SIZE;
-    let slot_gap = UiBuilder::JEI_SLOT_GAP;
-    let cols = UiBuilder::JEI_COLS;
-    let rows = UiBuilder::JEI_ROWS;
-    let panel_w = (cols as f32) * (slot_size + slot_gap) - slot_gap;
-    let start_x = screen_w - panel_w - 20.0;
-    let start_y = screen_h * 0.5 - 210.0;
-
-    let page_y = start_y - 28.0;
-    let btn_w = 26.0;
-    let btn_h = 20.0;
-    let search_y = start_y + (rows as f32) * (slot_size + slot_gap) + 8.0;
-    let search_h = 24.0;
-
-    // Filter catalog
-    let search_lower = state.jei_search_text.text().trim().to_lowercase();
-    let catalog: Vec<ItemId> = state
+    let catalog = state
         .item_registry
-        .all_items()
-        .into_iter()
-        .filter(|def| {
-            if search_lower.is_empty() {
-                true
-            } else {
-                def.display_name.to_lowercase().contains(&search_lower)
-            }
-        })
-        .map(|def| def.id)
-        .collect();
-    let items_per_page = cols * rows;
+        .catalog_items(state.jei_active_tab, state.jei_search_text.text());
+    let items_per_page = UiBuilder::JEI_COLS * UiBuilder::JEI_ROWS;
     let total_pages = ((catalog.len() + items_per_page - 1) / items_per_page).max(1);
 
-    // Prev Button [<]
-    let prev_x = start_x;
-    if cx >= prev_x && cx <= prev_x + btn_w && cy >= page_y && cy <= page_y + btn_h {
-        if state.jei_page > 0 {
-            state.jei_page -= 1;
-        } else {
-            state.jei_page = total_pages.saturating_sub(1);
-        }
-        return true;
-    }
-
-    // Next Button [>]
-    let next_x = start_x + panel_w - btn_w;
-    if cx >= next_x && cx <= next_x + btn_w && cy >= page_y && cy <= page_y + btn_h {
-        state.jei_page = (state.jei_page + 1) % total_pages;
-        return true;
-    }
-
-    // Search Bar
-    if cx >= start_x && cx <= start_x + panel_w && cy >= search_y && cy <= search_y + search_h {
-        if is_right_click {
-            state.jei_search_text.clear();
+    match hit {
+        RecipeBrowserHit::Tab(tab) => {
+            state.jei_active_tab = tab;
             state.jei_page = 0;
-        }
-        state.jei_search_focused = true;
-        return true;
-    }
-
-    // Item Catalog Grid
-    let page_offset = state.jei_page * items_per_page;
-    for r in 0..rows {
-        for c in 0..cols {
-            let slot_idx = page_offset + r * cols + c;
-            let sx = start_x + (c as f32) * (slot_size + slot_gap);
-            let sy = start_y + (r as f32) * (slot_size + slot_gap);
-
-            if cx >= sx && cx <= sx + slot_size && cy >= sy && cy <= sy + slot_size {
-                if slot_idx < catalog.len() {
-                    let clicked_id = catalog[slot_idx];
-                    if state.player_stats.game_mode.is_creative() && !is_right_click {
-                        let max_stack = state
-                            .item_registry
-                            .get(clicked_id)
-                            .map(|d| d.max_stack)
-                            .unwrap_or(64);
-                        if state.cursor_held.is_empty() || state.cursor_held.item_id != clicked_id {
-                            state.cursor_held = ItemSlot::new(clicked_id, max_stack);
-                            if blockgame_core::storage::BackpackState::is_backpack_item(clicked_id) {
-                                state.backpacks.ensure_slot_id(&mut state.cursor_held);
-                            }
-                        } else {
-                            state.cursor_held = ItemSlot::EMPTY;
-                        }
-                    } else {
-                        state.jei_recipe_modal = Some(JeiRecipeModalState {
-                            target_item: clicked_id,
-                            is_usage_mode: is_right_click,
-                            recipe_index: 0,
-                        });
-                    }
-                }
-                return true;
+            state.jei_search_focused = false;
+            if !state.jei_search_text.text().is_empty() {
+                state.jei_search_text.clear();
             }
         }
+        RecipeBrowserHit::PrevPage => {
+            if state.jei_page > 0 {
+                state.jei_page -= 1;
+            } else {
+                state.jei_page = total_pages.saturating_sub(1);
+            }
+        }
+        RecipeBrowserHit::NextPage => {
+            state.jei_page = (state.jei_page + 1) % total_pages;
+        }
+        RecipeBrowserHit::SearchBar => {
+            if is_right_click {
+                state.jei_search_text.clear();
+                state.jei_page = 0;
+            }
+            state.jei_search_focused = true;
+        }
+        RecipeBrowserHit::ItemSlot(slot_in_page) => {
+            let slot_idx = state.jei_page * items_per_page + slot_in_page;
+            if slot_idx < catalog.len() {
+                let clicked_id = catalog[slot_idx];
+                if state.player_stats.game_mode.is_creative() && !is_right_click {
+                    let max_stack = state
+                        .item_registry
+                        .get(clicked_id)
+                        .map(|d| d.max_stack)
+                        .unwrap_or(64);
+                    if state.cursor_held.is_empty() || state.cursor_held.item_id != clicked_id {
+                        state.cursor_held = ItemSlot::new(clicked_id, max_stack);
+                        if blockgame_core::storage::BackpackState::is_backpack_item(clicked_id) {
+                            state.backpacks.ensure_slot_id(&mut state.cursor_held);
+                        }
+                    } else {
+                        state.cursor_held = ItemSlot::EMPTY;
+                    }
+                } else {
+                    open_recipe_modal_for_item(state, clicked_id, is_right_click, false);
+                }
+            }
+        }
+        RecipeBrowserHit::PanelBackground => {
+            state.jei_search_focused = false;
+        }
     }
 
-    // Check if clicked anywhere inside JEI panel bounding box
-    if cx >= start_x - 6.0
-        && cx <= start_x + panel_w + 6.0
-        && cy >= page_y - 6.0
-        && cy <= search_y + search_h + 6.0
-    {
-        state.jei_search_focused = false;
-        return true;
-    }
-
-    // Outside JEI panel -> unfocus search bar
-    state.jei_search_focused = false;
-    false
+    true
 }
 
 fn find_hovered_item(state: &AppState) -> Option<ItemId> {
     let (screen_w, screen_h, [cx, cy]) = state.ui_metrics();
 
-    // 1. Check JEI Grid
-    let slot_size_jei = UiBuilder::JEI_SLOT_SIZE;
-    let slot_gap_jei = UiBuilder::JEI_SLOT_GAP;
-    let cols = UiBuilder::JEI_COLS;
-    let rows = UiBuilder::JEI_ROWS;
-    let panel_w = (cols as f32) * (slot_size_jei + slot_gap_jei) - slot_gap_jei;
-    let start_x_jei = screen_w - panel_w - 20.0;
-    let start_y_jei = screen_h * 0.5 - 210.0;
+    // 0. If Recipe Modal is open, only inspect slots inside the modal
+    if let Some(entry) = state.recipe_modal.current {
+        let (disp, total_recipes) = resolve_modal_display_recipe(state, &entry);
+        let is_world_gen = disp.category == blockgame_core::crafting::RecipeCategory::WorldGen;
+        let eval = evaluate_recipe_for_state(state, &disp);
+        return match UiBuilder::hit_test_recipe_modal(
+            screen_w,
+            screen_h,
+            cx,
+            cy,
+            state.recipe_modal.can_go_back(),
+            total_recipes.max(1),
+            is_world_gen,
+            eval.availability.is_visible(),
+        ) {
+            RecipeModalHit::InputSlot(idx) => disp.inputs[idx],
+            RecipeModalHit::OutputSlot if !disp.output.is_empty() => Some(disp.output.item_id),
+            _ => None,
+        };
+    }
 
-    let search_lower = state.jei_search_text.text().trim().to_lowercase();
-    let catalog: Vec<ItemId> = state
-        .item_registry
-        .all_items()
-        .into_iter()
-        .filter(|def| {
-            if search_lower.is_empty() {
-                true
-            } else {
-                def.display_name.to_lowercase().contains(&search_lower)
-            }
-        })
-        .map(|def| def.id)
-        .collect();
-    let items_per_page = cols * rows;
-    let page_offset = state.jei_page * items_per_page;
-
-    for r in 0..rows {
-        for c in 0..cols {
-            let slot_idx = page_offset + r * cols + c;
-            let sx = start_x_jei + (c as f32) * (slot_size_jei + slot_gap_jei);
-            let sy = start_y_jei + (r as f32) * (slot_size_jei + slot_gap_jei);
-
-            if cx >= sx && cx <= sx + slot_size_jei && cy >= sy && cy <= sy + slot_size_jei {
-                if slot_idx < catalog.len() {
-                    return Some(catalog[slot_idx]);
-                }
-            }
+    // 1. Check Recipe Browser Grid
+    if let Some(RecipeBrowserHit::ItemSlot(slot_in_page)) =
+        UiBuilder::hit_test_recipe_browser(screen_w, screen_h, cx, cy)
+    {
+        let catalog = state
+            .item_registry
+            .catalog_items(state.jei_active_tab, state.jei_search_text.text());
+        let items_per_page = UiBuilder::JEI_COLS * UiBuilder::JEI_ROWS;
+        let slot_idx = state.jei_page * items_per_page + slot_in_page;
+        if slot_idx < catalog.len() {
+            return Some(catalog[slot_idx]);
         }
     }
 
