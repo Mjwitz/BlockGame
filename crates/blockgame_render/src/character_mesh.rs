@@ -352,14 +352,29 @@ fn tint_hurt(c: RgbColor, hurt: bool) -> [f32; 3] {
     rgb.to_f32_array()
 }
 
-/// Builds the complete stylized articulated low-poly mesh for all visible players.
+/// Builds the complete stylized articulated low-poly mesh for all visible players using default daylight `[1.0, 0.0]`.
 pub fn build_character_rig_mesh(players: &[PlayerModelState], time_secs: f32) -> CharacterMesh {
+    build_character_rig_mesh_lit(players, time_secs, |_| [1.0, 0.0])
+}
+
+/// Builds the complete stylized articulated low-poly mesh for all visible players, sampling
+/// world `(sunlight, blocklight)` at each living character's torso height while preserving hurt-flash visibility.
+pub fn build_character_rig_mesh_lit<F>(
+    players: &[PlayerModelState],
+    time_secs: f32,
+    mut sample_light: F,
+) -> CharacterMesh
+where
+    F: FnMut(Vec3) -> [f32; 2],
+{
     let mut mesh = CharacterMesh::new();
     for player in players {
         if player.health <= 0.0 {
             continue;
         }
-        append_single_player(&mut mesh, player, time_secs);
+        let sampled = sample_light(player.position + Vec3::new(0.0, 1.2, 0.0));
+        let base_light = [sampled[0].clamp(0.0, 1.0), sampled[1].clamp(0.0, 1.0)];
+        append_single_player(&mut mesh, player, time_secs, base_light);
     }
     mesh
 }
@@ -375,7 +390,7 @@ pub fn build_single_character_preview_mesh(
     p.yaw = yaw;
     p.walk_anim = walk_anim;
     let mut mesh = CharacterMesh::new();
-    append_single_player(&mut mesh, &p, time_secs);
+    append_single_player(&mut mesh, &p, time_secs, [1.0, 0.0]);
     mesh
 }
 
@@ -406,11 +421,21 @@ pub fn preview_camera_uniform(face_zoom: bool, aspect: f32) -> CameraUniform {
     }
 }
 
-fn append_single_player(mesh: &mut CharacterMesh, player: &PlayerModelState, time_secs: f32) {
+fn append_single_player(
+    mesh: &mut CharacterMesh,
+    player: &PlayerModelState,
+    time_secs: f32,
+    base_light: [f32; 2],
+) {
     let app = player.appearance.sanitized();
     let dims = frame_dimensions(app.body_frame);
     let hurt = player.hurt_timer > 0.0;
-    let light = if hurt { [1.0, 0.5] } else { [1.0, 0.0] };
+    let clamped = [base_light[0].clamp(0.0, 1.0), base_light[1].clamp(0.0, 1.0)];
+    let light = if hurt {
+        [clamped[0].max(0.4), clamped[1].max(0.5)]
+    } else {
+        clamped
+    };
 
     let skin = tint_hurt(app.skin_tone, hurt);
     let skin_shade = tint_hurt(app.skin_tone.scale(0.88), hurt);
@@ -1601,5 +1626,70 @@ mod tests {
                 face_center - center
             );
         }
+    }
+
+    #[test]
+    fn test_build_character_rig_mesh_lit_world_lighting_and_hurt_flash() {
+        let app = CharacterAppearance::default();
+        let cave_player = PlayerModelState::new(1, "Cave", Vec3::new(0.0, 10.0, 0.0), app);
+        let torch_player = PlayerModelState::new(2, "Torch", Vec3::new(100.0, 10.0, 0.0), app);
+        let mut hurt_cave_player =
+            PlayerModelState::new(3, "HurtCave", Vec3::new(200.0, 10.0, 0.0), app);
+        hurt_cave_player.hurt_timer = 0.25;
+        let mut dead_player = PlayerModelState::new(4, "Dead", Vec3::new(300.0, 10.0, 0.0), app);
+        dead_player.health = 0.0;
+
+        let mut sampled_positions = Vec::new();
+        let lit_mesh = build_character_rig_mesh_lit(
+            &[cave_player.clone(), torch_player.clone(), hurt_cave_player.clone(), dead_player],
+            0.0,
+            |pos| {
+                sampled_positions.push(pos);
+                if pos.x > 150.0 {
+                    [0.0, 0.0]
+                } else if pos.x > 50.0 {
+                    [0.0, 0.8]
+                } else {
+                    [0.0, 0.0]
+                }
+            },
+        );
+
+        // Should sample at torso height (y + 1.2) once for each living character (skipping dead)
+        assert_eq!(sampled_positions.len(), 3);
+        assert!((sampled_positions[0] - Vec3::new(0.0, 11.2, 0.0)).length() < 1e-4);
+        assert!((sampled_positions[1] - Vec3::new(100.0, 11.2, 0.0)).length() < 1e-4);
+        assert!((sampled_positions[2] - Vec3::new(200.0, 11.2, 0.0)).length() < 1e-4);
+
+        let cave_verts: Vec<_> = lit_mesh.vertices.iter().filter(|v| v.position[0] < 50.0).collect();
+        let torch_verts: Vec<_> = lit_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 50.0 && v.position[0] < 150.0)
+            .collect();
+        let hurt_verts: Vec<_> = lit_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 150.0 && v.position[0] < 250.0)
+            .collect();
+        let dead_verts: Vec<_> = lit_mesh.vertices.iter().filter(|v| v.position[0] > 250.0).collect();
+
+        assert!(!cave_verts.is_empty());
+        assert!(!torch_verts.is_empty());
+        assert!(!hurt_verts.is_empty());
+        assert!(dead_verts.is_empty());
+
+        assert!(cave_verts.iter().all(|v| v.light == [0.0, 0.0]));
+        assert!(torch_verts.iter().all(|v| v.light == [0.0, 0.8]));
+        assert!(
+            hurt_verts.iter().all(|v| v.light[0] >= 0.4 && v.light[1] >= 0.5),
+            "Hurt flash must remain visible even in pitch-dark caves"
+        );
+
+        // Unlit default builder and Character Creator turntable preview remain studio-lit [1.0, 0.0]
+        let default_rig = build_character_rig_mesh(&[cave_player], 0.0);
+        assert!(default_rig.vertices.iter().all(|v| v.light == [1.0, 0.0]));
+        let preview = build_single_character_preview_mesh(&app, 0.0, 0.0, 0.0);
+        assert!(preview.vertices.iter().all(|v| v.light == [1.0, 0.0]));
     }
 }

@@ -11,10 +11,11 @@ use blockgame_core::{
         get_leaf_decay_drops, is_farmland_hydrated, is_leaf_supported, try_grow_cactus, BlockId,
         BlockRegistry,
     },
-    chunk::{Chunk, ChunkPos, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z, VERTICAL_CHUNKS},
+    chunk::{Chunk, ChunkPos, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z, CHUNK_VOLUME, VERTICAL_CHUNKS},
     direction::Direction,
     entity::{FallingBlock, FallingBlockStatus, ItemDrop, ItemDropStatus},
     item::{ItemId, ItemSlot},
+    lighting::{calculate_chunk_lighting_with_sources, LightValue},
     monster::{can_monster_spawn_at, ArrowProjectile, MonsterEntity, MonsterKind},
     physics::AABB,
     world::{world_to_chunk_coords, World},
@@ -27,6 +28,7 @@ use rayon::prelude::*;
 /// Meshes a single chunk using loaded neighbor chunks when available and returning `None`
 /// for out-of-bounds coordinates in currently unloaded chunks so phantom water chunk-border
 /// walls are not emitted before neighbor chunks finish streaming.
+#[allow(dead_code)]
 fn mesh_chunk_from_world(
     world: &World,
     registry: &BlockRegistry,
@@ -41,31 +43,56 @@ fn mesh_chunk_from_world_with_options(
     chunk: &Chunk,
     fast_leaves: bool,
 ) -> ChunkMesh {
-    if chunk.is_all_air() {
-        return ChunkMesh::new();
-    }
-    let mesher = ChunkMesher::new(registry).with_fast_leaves(fast_leaves);
     let origin = chunk.pos.to_world_origin();
     let sources = world.get_light_sources_near(origin, 15);
+    let col_chunks: [Option<&Chunk>; VERTICAL_CHUNKS as usize] = std::array::from_fn(|cy| {
+        world.get_chunk(ChunkPos::new(chunk.pos.0.x, cy as i32, chunk.pos.0.z))
+    });
+    let query_column_opt = |lx: i32, ly: i32, lz: i32| -> Option<BlockId> {
+        let wp = origin + IVec3::new(lx, ly, lz);
+        let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
+        if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
+            Some(BlockId::AIR)
+        } else if ncpos.0.x == chunk.pos.0.x && ncpos.0.z == chunk.pos.0.z {
+            col_chunks[ncpos.0.y as usize].map(|c| c.get_unchecked(nlx, nly, nlz))
+        } else {
+            world
+                .get_chunk(ncpos)
+                .map(|c| c.get_unchecked(nlx, nly, nlz))
+        }
+    };
+
+    if chunk.is_all_air() {
+        let has_blocks_above = ((chunk.pos.0.y + 1).max(0)..VERTICAL_CHUNKS)
+            .any(|cy| col_chunks[cy as usize].is_some_and(|c| !c.is_all_air()));
+        let mut mesh = ChunkMesh::new();
+        mesh.light_data = if !has_blocks_above && sources.is_empty() {
+            Some(Box::new([LightValue::new(15, 0).0; CHUNK_VOLUME]))
+        } else {
+            let light_map = calculate_chunk_lighting_with_sources(
+                chunk,
+                registry,
+                &sources,
+                |lx, ly, lz| query_column_opt(lx, ly, lz).unwrap_or(BlockId::AIR),
+            );
+            Some(light_map.into_raw_data())
+        };
+        return mesh;
+    }
+
+    let mesher = ChunkMesher::new(registry).with_fast_leaves(fast_leaves);
     mesher.mesh_chunk_with_lighting_and_meta_opt(
         chunk,
         &sources,
-        |lx, ly, lz| {
-            let wp = origin + IVec3::new(lx, ly, lz);
-            let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
-            if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
-                Some(BlockId::AIR)
-            } else {
-                world
-                    .get_chunk(ncpos)
-                    .map(|c| c.get_unchecked(nlx, nly, nlz))
-            }
-        },
+        query_column_opt,
         |lx, ly, lz| {
             let wp = origin + IVec3::new(lx, ly, lz);
             let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
             if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
                 0
+            } else if ncpos.0.x == chunk.pos.0.x && ncpos.0.z == chunk.pos.0.z {
+                col_chunks[ncpos.0.y as usize]
+                    .map_or(0, |c| c.get_facing_unchecked(nlx, nly, nlz) & 0x0F)
             } else {
                 world
                     .get_chunk(ncpos)
@@ -93,12 +120,21 @@ fn mesh_batch_parallel(
             let Some(center) = world.get_chunk(pos) else {
                 continue;
             };
-            if center.is_all_air() {
-                let _ = tx.send((pos, epoch, ChunkMesh::new(), Vec::new()));
-                continue;
-            }
             let origin = pos.to_world_origin();
             let sources = world.get_light_sources_near(origin, 15);
+            if center.is_all_air() {
+                let has_blocks_above = ((pos.0.y + 1).max(0)..VERTICAL_CHUNKS).any(|cy| {
+                    world
+                        .get_chunk(ChunkPos::new(pos.0.x, cy, pos.0.z))
+                        .is_some_and(|c| !c.is_all_air())
+                });
+                if !has_blocks_above && sources.is_empty() {
+                    let mut mesh = ChunkMesh::new();
+                    mesh.light_data = Some(Box::new([LightValue::new(15, 0).0; CHUNK_VOLUME]));
+                    let _ = tx.send((pos, epoch, mesh, Vec::new()));
+                    continue;
+                }
+            }
             jobs.push((pos, epoch, sources));
 
             // Snapshot deduplicated 3x3 neighbor columns (including sky-light columns above)
@@ -123,27 +159,50 @@ fn mesh_batch_parallel(
         let Some(chunk) = snapshot.get(&pos) else {
             return;
         };
-        let mesher = ChunkMesher::new(registry).with_fast_leaves(fast_leaves);
         let origin = pos.to_world_origin();
+        let col_chunks: [Option<&Chunk>; VERTICAL_CHUNKS as usize] = std::array::from_fn(|cy| {
+            snapshot.get(&ChunkPos::new(pos.0.x, cy as i32, pos.0.z))
+        });
+        let query_column_opt = |lx: i32, ly: i32, lz: i32| -> Option<BlockId> {
+            let wp = origin + IVec3::new(lx, ly, lz);
+            let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
+            if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
+                Some(BlockId::AIR)
+            } else if ncpos.0.x == pos.0.x && ncpos.0.z == pos.0.z {
+                col_chunks[ncpos.0.y as usize].map(|c| c.get_unchecked(nlx, nly, nlz))
+            } else {
+                snapshot
+                    .get(&ncpos)
+                    .map(|c| c.get_unchecked(nlx, nly, nlz))
+            }
+        };
+
+        if chunk.is_all_air() {
+            let light_map = calculate_chunk_lighting_with_sources(
+                chunk,
+                registry,
+                &sources,
+                |lx, ly, lz| query_column_opt(lx, ly, lz).unwrap_or(BlockId::AIR),
+            );
+            let mut mesh = ChunkMesh::new();
+            mesh.light_data = Some(light_map.into_raw_data());
+            let _ = tx.send((pos, epoch, mesh, Vec::new()));
+            return;
+        }
+
+        let mesher = ChunkMesher::new(registry).with_fast_leaves(fast_leaves);
         let mesh = mesher.mesh_chunk_with_lighting_and_meta_opt(
             chunk,
             &sources,
-            |lx, ly, lz| {
-                let wp = origin + IVec3::new(lx, ly, lz);
-                let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
-                if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
-                    Some(BlockId::AIR)
-                } else {
-                    snapshot
-                        .get(&ncpos)
-                        .map(|c| c.get_unchecked(nlx, nly, nlz))
-                }
-            },
+            query_column_opt,
             |lx, ly, lz| {
                 let wp = origin + IVec3::new(lx, ly, lz);
                 let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
                 if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
                     0
+                } else if ncpos.0.x == pos.0.x && ncpos.0.z == pos.0.z {
+                    col_chunks[ncpos.0.y as usize]
+                        .map_or(0, |c| c.get_facing_unchecked(nlx, nly, nlz) & 0x0F)
                 } else {
                     snapshot
                         .get(&ncpos)
@@ -257,6 +316,15 @@ fn collect_affected_neighbors(world: &World, newly_inserted: &[ChunkPos]) -> Vec
                 affected.insert(n_pos);
             }
         }
+
+        if !new_chunk.is_all_air() {
+            for cy in 0..pos.0.y {
+                let below_pos = ChunkPos::new(pos.0.x, cy, pos.0.z);
+                if !inserted_set.contains(&below_pos) && world.has_chunk(below_pos) {
+                    affected.insert(below_pos);
+                }
+            }
+        }
     }
 
     affected.into_iter().collect()
@@ -296,6 +364,7 @@ pub struct WorldManager {
     pub gpu_cutout_chunks: HashMap<ChunkPos, GpuMeshBuffers>,
     pub gpu_foliage_chunks: HashMap<ChunkPos, GpuMeshBuffers>,
     pub gpu_water_chunks: HashMap<ChunkPos, GpuMeshBuffers>,
+    chunk_light_maps: HashMap<ChunkPos, Box<[u8; CHUNK_VOLUME]>>,
     fast_graphics: bool,
     gpu_chunks_dark_underground: HashSet<ChunkPos>,
     pending_gpu_uploads: HashMap<ChunkPos, ChunkMesh>,
@@ -363,6 +432,7 @@ impl WorldManager {
             gpu_cutout_chunks: HashMap::new(),
             gpu_foliage_chunks: HashMap::new(),
             gpu_water_chunks: HashMap::new(),
+            chunk_light_maps: HashMap::new(),
             fast_graphics: false,
             gpu_chunks_dark_underground: HashSet::new(),
             pending_gpu_uploads: HashMap::new(),
@@ -404,6 +474,89 @@ impl WorldManager {
         }
     }
 
+    /// Retains or clears the compact 4 KB light map attached to `mesh` for chunk `pos`.
+    pub fn apply_chunk_light(&mut self, pos: ChunkPos, mesh: &ChunkMesh) {
+        if let Some(light_data) = &mesh.light_data {
+            self.chunk_light_maps.insert(pos, light_data.clone());
+        } else {
+            self.chunk_light_maps.remove(&pos);
+        }
+    }
+
+    /// Meshes `pos` from the current `World` state on CPU without GPU uploads and retains its light map.
+    pub fn mesh_chunk_headless(&mut self, pos: ChunkPos) -> Option<ChunkMesh> {
+        let mesh = {
+            let world = self.world.lock().unwrap();
+            let chunk = world.get_chunk(pos)?;
+            mesh_chunk_from_world_with_options(&world, &self.registry, chunk, self.fast_graphics)
+        };
+        self.loaded_chunks_set.insert(pos);
+        self.apply_chunk_light(pos, &mesh);
+        Some(mesh)
+    }
+
+    /// Returns whether a compact 4 KB light map is currently cached for `pos`.
+    pub fn has_cached_light(&self, pos: ChunkPos) -> bool {
+        self.chunk_light_maps.contains_key(&pos)
+    }
+
+    /// Returns the number of chunks with retained light maps.
+    pub fn cached_light_chunk_count(&self) -> usize {
+        self.chunk_light_maps.len()
+    }
+
+    /// Clears all cached per-chunk light maps (used when resetting or reloading world state).
+    pub fn clear_light_cache(&mut self) {
+        self.chunk_light_maps.clear();
+    }
+
+    /// Recomputes and caches light maps on CPU for all chunks affected by a block edit at `pos`.
+    pub fn refresh_chunk_lights_for_edit(
+        &mut self,
+        pos: IVec3,
+        light_source_changed: bool,
+        sky_opacity_changed: bool,
+    ) {
+        let mut chunks_to_rebuild = Vec::new();
+        Self::add_chunk_and_neighbors(pos, &mut chunks_to_rebuild);
+        if light_source_changed {
+            Self::add_light_neighborhood(pos, &mut chunks_to_rebuild);
+        }
+        if sky_opacity_changed {
+            Self::add_skylight_column_below(pos, &mut chunks_to_rebuild);
+        }
+        chunks_to_rebuild.sort_by_key(|c| (c.0.x, c.0.y, c.0.z));
+        chunks_to_rebuild.dedup();
+        for cpos in chunks_to_rebuild {
+            self.mesh_chunk_headless(cpos);
+        }
+    }
+
+    /// Samples normalized `[sunlight, blocklight]` at integer world block coordinates `block_pos`.
+    /// Falls back to full daylight `[1.0, 0.0]` when the containing chunk is not cached/loaded.
+    pub fn sample_light_at_block(&self, block_pos: IVec3) -> [f32; 2] {
+        let (cpos, lx, ly, lz) = world_to_chunk_coords(block_pos);
+        let Some(light_data) = self.chunk_light_maps.get(&cpos) else {
+            return [1.0, 0.0];
+        };
+        let lv = LightValue(light_data[Chunk::index(lx, ly, lz)]);
+        [lv.sun() as f32 / 15.0, lv.block() as f32 / 15.0]
+    }
+
+    /// Samples normalized `[sunlight, blocklight]` at continuous world position `world_pos`.
+    /// Falls back to full daylight `[1.0, 0.0]` when the containing chunk is unloaded or non-finite.
+    pub fn sample_light_at(&self, world_pos: Vec3) -> [f32; 2] {
+        if !world_pos.is_finite() {
+            return [1.0, 0.0];
+        }
+        let block_pos = IVec3::new(
+            world_pos.x.floor() as i32,
+            world_pos.y.floor() as i32,
+            world_pos.z.floor() as i32,
+        );
+        self.sample_light_at_block(block_pos)
+    }
+
     pub fn store_mesh(
         &mut self,
         pos: ChunkPos,
@@ -411,6 +564,7 @@ impl WorldManager {
         device: &wgpu::Device,
         pipeline: &VoxelPipeline,
     ) {
+        self.apply_chunk_light(pos, mesh);
         if let Some(gpu_mesh) = pipeline.upload_mesh(device, mesh) {
             self.gpu_chunks.insert(pos, gpu_mesh);
             if pos.0.y <= 1 && !mesh.vertices.iter().any(|v| v.light[0] > 0.05) {
@@ -601,6 +755,7 @@ impl WorldManager {
         self.animal_spawned_columns = data.animal_spawned_columns.clone();
         self.temples = data.temples.clone();
         self.villages = data.villages.clone();
+        self.clear_light_cache();
     }
 
     /// Captures all modified chunks, containers, entities, and simulation timers from this `WorldManager`
@@ -755,8 +910,8 @@ impl WorldManager {
         }
     }
 
-    /// Removes GPU buffers and streaming state for chunks beyond `render_distance + 2`.
-    fn unload_distant_chunks(&mut self, current_chunk: ChunkPos) {
+    /// Removes GPU buffers, cached light maps, and streaming state for chunks beyond `render_distance + 2`.
+    pub fn unload_distant_chunks(&mut self, current_chunk: ChunkPos) {
         let unload_radius_sq = (self.render_distance + 2) * (self.render_distance + 2);
         let pcx = current_chunk.0.x;
         let pcz = current_chunk.0.z;
@@ -769,6 +924,7 @@ impl WorldManager {
             .chain(self.gpu_cutout_chunks.keys())
             .chain(self.gpu_foliage_chunks.keys())
             .chain(self.gpu_water_chunks.keys())
+            .chain(self.chunk_light_maps.keys())
             .chain(self.pending_gpu_uploads.keys())
             .chain(self.dirty_remesh.iter())
         {
@@ -785,6 +941,7 @@ impl WorldManager {
             self.gpu_foliage_chunks.remove(&pos);
             self.gpu_water_chunks.remove(&pos);
             self.gpu_chunks_dark_underground.remove(&pos);
+            self.chunk_light_maps.remove(&pos);
             self.pending_gpu_uploads.remove(&pos);
             self.loaded_chunks_set.remove(&pos);
             self.fluid_scanned_chunks.remove(&pos);
@@ -1270,6 +1427,14 @@ impl WorldManager {
         }
     }
 
+    #[inline]
+    fn add_skylight_column_below(pos: IVec3, chunks: &mut Vec<ChunkPos>) {
+        let (chunk_pos, _, _, _) = world_to_chunk_coords(pos);
+        for cy in 0..chunk_pos.0.y {
+            chunks.push(ChunkPos::new(chunk_pos.0.x, cy, chunk_pos.0.z));
+        }
+    }
+
     pub fn break_block(
         &mut self,
         pos: IVec3,
@@ -1408,19 +1573,11 @@ impl WorldManager {
             // Schedule nearby Water/Lava to flow dynamically into the newly opened space
             self.fluid_sim.schedule_block_and_neighbors(pos, &world);
 
+            if self.registry.is_transparent(current) != self.registry.is_transparent(replacement) {
+                Self::add_skylight_column_below(pos, &mut chunks_to_rebuild);
+            }
             if is_light_source {
-                let (chunk_pos, _, _, _) = world_to_chunk_coords(pos);
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            chunks_to_rebuild.push(ChunkPos::new(
-                                chunk_pos.0.x + dx,
-                                chunk_pos.0.y + dy,
-                                chunk_pos.0.z + dz,
-                            ));
-                        }
-                    }
-                }
+                Self::add_light_neighborhood(pos, &mut chunks_to_rebuild);
             }
             chunks_to_rebuild.sort_by_key(|c| (c.0.x, c.0.y, c.0.z));
             chunks_to_rebuild.dedup();
@@ -1518,6 +1675,7 @@ impl WorldManager {
                             if bid.is_log() {
                                 world.set_block(npos, BlockId::AIR);
                                 Self::add_chunk_and_neighbors(npos, &mut chunks_to_rebuild);
+                                Self::add_skylight_column_below(npos, &mut chunks_to_rebuild);
                                 felled.push((npos, bid));
                                 queue.push_back(npos);
                                 if felled.len() >= max_logs {
@@ -1806,19 +1964,11 @@ impl WorldManager {
             }
             self.fluid_sim.schedule_block_and_neighbors(pos, &world);
 
+            if self.registry.is_transparent(current) != self.registry.is_transparent(block_id) {
+                Self::add_skylight_column_below(pos, &mut chunks_to_rebuild);
+            }
             if is_light_source {
-                let (chunk_pos, _, _, _) = world_to_chunk_coords(pos);
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            chunks_to_rebuild.push(ChunkPos::new(
-                                chunk_pos.0.x + dx,
-                                chunk_pos.0.y + dy,
-                                chunk_pos.0.z + dz,
-                            ));
-                        }
-                    }
-                }
+                Self::add_light_neighborhood(pos, &mut chunks_to_rebuild);
             }
             chunks_to_rebuild.sort_by_key(|c| (c.0.x, c.0.y, c.0.z));
             chunks_to_rebuild.dedup();
@@ -3469,14 +3619,19 @@ impl WorldManager {
 
             for (pos, is_burning) in lit_changes {
                 let current_block = world.get_block(pos);
-                if is_burning && current_block == BlockId::FURNACE {
+                let toggled = if is_burning && current_block == BlockId::FURNACE {
                     world.set_block(pos, BlockId::FURNACE_LIT);
-                    let (cp, _, _, _) = world_to_chunk_coords(pos);
-                    changed_chunks.insert(cp);
+                    true
                 } else if !is_burning && current_block == BlockId::FURNACE_LIT {
                     world.set_block(pos, BlockId::FURNACE);
-                    let (cp, _, _, _) = world_to_chunk_coords(pos);
-                    changed_chunks.insert(cp);
+                    true
+                } else {
+                    false
+                };
+                if toggled {
+                    let mut light_chunks = Vec::new();
+                    Self::add_light_neighborhood(pos, &mut light_chunks);
+                    changed_chunks.extend(light_chunks);
                 }
             }
         }
@@ -3516,14 +3671,19 @@ impl WorldManager {
             }
             for (pos, is_burning) in lit_changes {
                 let cur = world.get_block(pos);
-                if is_burning && cur == BlockId::COOKING_POT {
+                let toggled = if is_burning && cur == BlockId::COOKING_POT {
                     world.set_block(pos, BlockId::COOKING_POT_LIT);
-                    let (cp, _, _, _) = world_to_chunk_coords(pos);
-                    changed_chunks.insert(cp);
+                    true
                 } else if !is_burning && cur == BlockId::COOKING_POT_LIT {
                     world.set_block(pos, BlockId::COOKING_POT);
-                    let (cp, _, _, _) = world_to_chunk_coords(pos);
-                    changed_chunks.insert(cp);
+                    true
+                } else {
+                    false
+                };
+                if toggled {
+                    let mut light_chunks = Vec::new();
+                    Self::add_light_neighborhood(pos, &mut light_chunks);
+                    changed_chunks.extend(light_chunks);
                 }
             }
         }
@@ -3689,6 +3849,7 @@ impl WorldManager {
 
                 for (_, land_pos) in &landed_blocks {
                     Self::add_chunk_and_neighbors(*land_pos, &mut chunks_to_rebuild);
+                    Self::add_skylight_column_below(*land_pos, &mut chunks_to_rebuild);
                     let (u_drops, mod_pos, fall_blocks) =
                         break_unsupported_attached(*land_pos, &mut world, &self.registry);
                     for mpos in mod_pos {
@@ -3746,19 +3907,11 @@ impl WorldManager {
             let is_light_change = old_block.is_emissive() || block_id.is_emissive();
             world.set_block(pos, block_id);
 
+            if self.registry.is_transparent(old_block) != self.registry.is_transparent(block_id) {
+                Self::add_skylight_column_below(pos, &mut chunks_to_rebuild);
+            }
             if is_light_change {
-                let (chunk_pos, _, _, _) = world_to_chunk_coords(pos);
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            chunks_to_rebuild.push(ChunkPos::new(
-                                chunk_pos.0.x + dx,
-                                chunk_pos.0.y + dy,
-                                chunk_pos.0.z + dz,
-                            ));
-                        }
-                    }
-                }
+                Self::add_light_neighborhood(pos, &mut chunks_to_rebuild);
             }
 
             chunks_to_rebuild.sort_by_key(|c| (c.0.x, c.0.y, c.0.z));
@@ -4229,6 +4382,279 @@ mod tests {
             !fm_mesh.foliage_vertices.is_empty() && fm_mesh.foliage_vertices.len() % 8 == 0,
             "Flower Meadow chunk should emit 2-quad (8-vertex) flowers/tall grass into foliage stream"
         );
+    }
+
+    #[test]
+    fn test_world_manager_light_cache_sky_cave_torch_and_unloaded_fallback() {
+        let registry = Arc::new(BlockRegistry::new());
+        let mut wm = WorldManager::new(1337, 2, registry);
+
+        // Unloaded chunk queries must return safe daylight fallback [1.0, 0.0]
+        assert!(!wm.has_cached_light(ChunkPos::new(5, 3, 5)));
+        assert_eq!(wm.sample_light_at(Vec3::new(85.5, 50.0, 85.5)), [1.0, 0.0]);
+        assert_eq!(wm.sample_light_at_block(IVec3::new(85, 50, 85)), [1.0, 0.0]);
+
+        {
+            let mut world = wm.world().lock().unwrap();
+
+            // Chunk (0, 2, 0): solid stone roof at y = 32 across whole chunk, open sky above y = 33..47
+            let mut roof_chunk = Chunk::new(ChunkPos::new(0, 2, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    roof_chunk.set(x, 0, z, BlockId::STONE);
+                }
+            }
+            world.insert_chunk(roof_chunk);
+
+            // Chunk (0, 1, 0): ALL-AIR vaulted cave chamber underneath the stone roof
+            world.insert_chunk(Chunk::new(ChunkPos::new(0, 1, 0)));
+
+            // Chunk (0, 0, 0): cave floor at y = 10, torch at (4, 11, 4)
+            let mut floor_chunk = Chunk::new(ChunkPos::new(0, 0, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    floor_chunk.set(x, 10, z, BlockId::STONE);
+                }
+            }
+            floor_chunk.set(4, 11, 4, BlockId::TORCH);
+            world.insert_chunk(floor_chunk);
+        }
+
+        // Mesh all three chunks headlessly (including the all-air cave chunk)
+        wm.mesh_chunk_headless(ChunkPos::new(0, 2, 0));
+        wm.mesh_chunk_headless(ChunkPos::new(0, 1, 0));
+        wm.mesh_chunk_headless(ChunkPos::new(0, 0, 0));
+
+        assert_eq!(wm.cached_light_chunk_count(), 3);
+        assert!(wm.has_cached_light(ChunkPos::new(0, 1, 0)));
+
+        // Open sky above stone roof
+        assert_eq!(wm.sample_light_at(Vec3::new(8.5, 35.2, 8.5)), [1.0, 0.0]);
+
+        // Enclosed all-air cave interior far from torch -> pitch dark [0.0, 0.0]
+        assert_eq!(wm.sample_light_at(Vec3::new(15.5, 24.0, 15.5)), [0.0, 0.0]);
+
+        // Cross-chunk torchlight reaching up into the all-air cave chunk (5 blocks above torch = 14 - 5 = 9)
+        let above_torch = wm.sample_light_at(Vec3::new(4.5, 16.2, 4.5));
+        assert!((above_torch[0] - 0.0).abs() < 1e-5);
+        assert!((above_torch[1] - 9.0 / 15.0).abs() < 1e-5);
+
+        // Dark enclosed cave floor far from torch
+        assert_eq!(wm.sample_light_at(Vec3::new(15.5, 11.2, 15.5)), [0.0, 0.0]);
+
+        // Torch-lit cave floor next to torch (distance 1 -> 13/15)
+        let near_torch = wm.sample_light_at(Vec3::new(5.5, 11.2, 4.5));
+        assert!((near_torch[0] - 0.0).abs() < 1e-5);
+        assert!((near_torch[1] - 13.0 / 15.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_world_manager_light_refresh_on_edits_and_removal_on_unload() {
+        let registry = Arc::new(BlockRegistry::new());
+        let mut wm = WorldManager::new(1337, 2, registry);
+
+        {
+            let mut world = wm.world().lock().unwrap();
+            let mut roof_left = Chunk::new(ChunkPos::new(0, 2, 0));
+            let mut roof_right = Chunk::new(ChunkPos::new(1, 2, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    roof_left.set(x, 4, z, BlockId::STONE); // y = 36 (not touching chunk y=1 border)
+                    roof_right.set(x, 4, z, BlockId::STONE);
+                }
+            }
+            world.insert_chunk(roof_left);
+            world.insert_chunk(roof_right);
+            world.insert_chunk(Chunk::new(ChunkPos::new(0, 1, 0)));
+            world.insert_chunk(Chunk::new(ChunkPos::new(1, 1, 0)));
+        }
+
+        for cpos in [
+            ChunkPos::new(0, 2, 0),
+            ChunkPos::new(1, 2, 0),
+            ChunkPos::new(0, 1, 0),
+            ChunkPos::new(1, 1, 0),
+        ] {
+            wm.mesh_chunk_headless(cpos);
+        }
+
+        assert_eq!(wm.sample_light_at(Vec3::new(8.5, 20.0, 8.5)), [0.0, 0.0]);
+        assert_eq!(wm.sample_light_at(Vec3::new(16.5, 20.0, 8.5)), [0.0, 0.0]);
+
+        // 1. Place a torch at chunk boundary (15, 20, 8) and refresh: cross-chunk light updates (1, 1, 0)
+        {
+            let mut world = wm.world().lock().unwrap();
+            world.set_block(IVec3::new(15, 20, 8), BlockId::TORCH);
+        }
+        wm.refresh_chunk_lights_for_edit(IVec3::new(15, 20, 8), true, false);
+        let neighbor_lit = wm.sample_light_at(Vec3::new(16.5, 20.0, 8.5));
+        assert!((neighbor_lit[0] - 0.0).abs() < 1e-5);
+        assert!((neighbor_lit[1] - 13.0 / 15.0).abs() < 1e-5);
+
+        // 2. Break the torch and refresh: cross-chunk light returns to darkness
+        {
+            let mut world = wm.world().lock().unwrap();
+            world.set_block(IVec3::new(15, 20, 8), BlockId::AIR);
+        }
+        wm.refresh_chunk_lights_for_edit(IVec3::new(15, 20, 8), true, false);
+        assert_eq!(wm.sample_light_at(Vec3::new(16.5, 20.0, 8.5)), [0.0, 0.0]);
+
+        // 3. Break roof block at (8, 36, 8) -> lower chunk (0, 1, 0) refreshes sunlight
+        {
+            let mut world = wm.world().lock().unwrap();
+            world.set_block(IVec3::new(8, 36, 8), BlockId::AIR);
+        }
+        wm.refresh_chunk_lights_for_edit(IVec3::new(8, 36, 8), false, true);
+        assert_eq!(wm.sample_light_at(Vec3::new(8.5, 20.0, 8.5)), [1.0, 0.0]);
+
+        // 4. Seal roof back at (8, 36, 8) -> darkness returns
+        {
+            let mut world = wm.world().lock().unwrap();
+            world.set_block(IVec3::new(8, 36, 8), BlockId::STONE);
+        }
+        wm.refresh_chunk_lights_for_edit(IVec3::new(8, 36, 8), false, true);
+        assert_eq!(wm.sample_light_at(Vec3::new(8.5, 20.0, 8.5)), [0.0, 0.0]);
+
+        // 5. Unloading distant chunks clears cached light maps and restores [1.0, 0.0] fallback
+        wm.unload_distant_chunks(ChunkPos::new(100, 1, 100));
+        assert_eq!(wm.cached_light_chunk_count(), 0);
+        assert!(!wm.has_cached_light(ChunkPos::new(0, 1, 0)));
+        assert_eq!(wm.sample_light_at(Vec3::new(8.5, 20.0, 8.5)), [1.0, 0.0]);
+
+        // 6. Re-caching and explicit clear_light_cache removes cached maps
+        wm.mesh_chunk_headless(ChunkPos::new(0, 1, 0));
+        assert_eq!(wm.cached_light_chunk_count(), 1);
+        wm.clear_light_cache();
+        assert_eq!(wm.cached_light_chunk_count(), 0);
+        assert_eq!(wm.sample_light_at(Vec3::new(8.5, 20.0, 8.5)), [1.0, 0.0]);
+    }
+
+    #[test]
+    fn test_world_light_wired_into_players_and_village_npcs() {
+        use blockgame_core::village::{
+            ShopkeeperEntity, ShopkeeperProfession, VillageGuardEntity, VillageTheme,
+        };
+        use blockgame_core::{CharacterAppearance, PlayerModelState};
+
+        let registry = Arc::new(BlockRegistry::new());
+        let mut wm = WorldManager::new(1337, 2, registry);
+
+        {
+            let mut world = wm.world().lock().unwrap();
+
+            // 1. Open sky chunk at (0, 3, 0): floor at y = 48
+            let mut sky_chunk = Chunk::new(ChunkPos::new(0, 3, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    sky_chunk.set(x, 0, z, BlockId::GRASS);
+                }
+            }
+            world.insert_chunk(sky_chunk);
+
+            // 2. Dark enclosed cave at chunk (10, 1, 0) (x = 160..176) beneath roof in (10, 2, 0)
+            let mut dark_roof = Chunk::new(ChunkPos::new(10, 2, 0));
+            let mut dark_cave = Chunk::new(ChunkPos::new(10, 1, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    dark_roof.set(x, 4, z, BlockId::STONE);
+                    dark_cave.set(x, 2, z, BlockId::STONE); // floor at y = 18
+                }
+            }
+            world.insert_chunk(dark_roof);
+            world.insert_chunk(dark_cave);
+
+            // 3. Lava-lit cave at chunk (20, 1, 0) (x = 320..336) beneath roof in (20, 2, 0)
+            let mut lava_roof = Chunk::new(ChunkPos::new(20, 2, 0));
+            let mut lava_cave = Chunk::new(ChunkPos::new(20, 1, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    lava_roof.set(x, 4, z, BlockId::STONE);
+                    lava_cave.set(x, 2, z, BlockId::STONE);
+                }
+            }
+            lava_cave.set(6, 3, 8, BlockId::LAVA); // world (326, 19, 8)
+            world.insert_chunk(lava_roof);
+            world.insert_chunk(lava_cave);
+        }
+
+        for cpos in [
+            ChunkPos::new(0, 3, 0),
+            ChunkPos::new(10, 2, 0),
+            ChunkPos::new(10, 1, 0),
+            ChunkPos::new(20, 2, 0),
+            ChunkPos::new(20, 1, 0),
+        ] {
+            wm.mesh_chunk_headless(cpos);
+        }
+
+        // Spawn Shopkeeper under open sky, Guard in dark cave
+        let sky_pos = Vec3::new(8.5, 49.0, 8.5);
+        let dark_guard_pos = Vec3::new(168.5, 19.0, 8.5);
+        let sk = ShopkeeperEntity::new(
+            1,
+            100,
+            VillageTheme::Plains,
+            ShopkeeperProfession::Toolsmith,
+            sky_pos,
+            sky_pos,
+            0,
+        );
+        let guard = VillageGuardEntity::new(2, 100, VillageTheme::Plains, dark_guard_pos);
+        wm.villages.shopkeepers.push(sk);
+        wm.villages.guards.push(guard);
+
+        // Player near Lava pool in cave, plus hurt remote player in dark cave
+        let lava_player = PlayerModelState::new(
+            10,
+            "Spelunker",
+            Vec3::new(327.5, 19.0, 8.5),
+            CharacterAppearance::default(),
+        );
+        let mut hurt_player = PlayerModelState::new(
+            11,
+            "Injured",
+            Vec3::new(164.5, 19.0, 8.5),
+            CharacterAppearance::default(),
+        );
+        hurt_player.hurt_timer = 0.3;
+
+        let mut models = vec![lava_player, hurt_player];
+        models.extend(wm.collect_village_npc_render_models());
+
+        let mesh = blockgame_render::build_character_rig_mesh_lit(&models, 0.0, |pos| {
+            wm.sample_light_at(pos)
+        });
+
+        let sky_verts: Vec<_> = mesh.vertices.iter().filter(|v| v.position[0] < 50.0).collect();
+        let dark_guard_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 166.5 && v.position[0] < 175.0)
+            .collect();
+        let hurt_player_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 160.0 && v.position[0] < 166.5)
+            .collect();
+        let lava_player_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 320.0)
+            .collect();
+
+        assert!(!sky_verts.is_empty());
+        assert!(!dark_guard_verts.is_empty());
+        assert!(!hurt_player_verts.is_empty());
+        assert!(!lava_player_verts.is_empty());
+
+        assert!(sky_verts.iter().all(|v| v.light == [1.0, 0.0]));
+        assert!(dark_guard_verts.iter().all(|v| v.light == [0.0, 0.0]));
+        assert!(hurt_player_verts
+            .iter()
+            .all(|v| v.light[0] >= 0.4 && v.light[1] >= 0.5));
+        assert!(lava_player_verts
+            .iter()
+            .all(|v| v.light[0] == 0.0 && v.light[1] >= 12.0 / 15.0 - 1e-4));
     }
 }
 

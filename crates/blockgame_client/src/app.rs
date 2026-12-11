@@ -9954,9 +9954,10 @@ impl BlockGameApp {
                 }
                 players_to_render.extend(state.world_manager.collect_village_npc_render_models());
                 if !players_to_render.is_empty() {
-                    let players_mesh = blockgame_render::build_character_rig_mesh(
+                    let players_mesh = blockgame_render::build_character_rig_mesh_lit(
                         &players_to_render,
                         state.total_time,
+                        |pos| state.world_manager.sample_light_at(pos),
                     );
                     state.player_dynamic_mesh.update(
                         &state.device,

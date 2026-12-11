@@ -3,7 +3,7 @@ pub mod vertex;
 use blockgame_core::{
     animal::{AnimalEntity, AnimalKind},
     block::{BlockId, BlockRegistry},
-    chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z},
+    chunk::{Chunk, CHUNK_SIZE_X, CHUNK_SIZE_Y, CHUNK_SIZE_Z, CHUNK_VOLUME},
     direction::Direction,
     entity::FallingBlock,
 };
@@ -23,6 +23,8 @@ pub struct ChunkMesh {
     pub foliage_indices: Vec<u32>,
     pub water_vertices: Vec<VoxelVertex>,
     pub water_indices: Vec<u32>,
+    /// Compact 4 KB packed chunk light map (`sun << 4 | block` per voxel) retained during meshing.
+    pub light_data: Option<Box<[u8; CHUNK_VOLUME]>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,7 @@ impl ChunkMesh {
             foliage_indices: Vec::new(),
             water_vertices: Vec::new(),
             water_indices: Vec::new(),
+            light_data: None,
         }
     }
 
@@ -622,6 +625,7 @@ impl<'a> ChunkMesher<'a> {
                 .extend(ice_mesh.water_indices.iter().map(|&idx| idx + base));
         }
 
+        mesh.light_data = Some(light_map.into_raw_data());
         mesh
     }
 
@@ -4729,5 +4733,40 @@ mod tests {
         // Fancy renders all 12 faces (48 verts), Fast culls the 2 shared internal faces (10 faces = 40 verts)
         assert_eq!(fancy_mesh.cutout_vertices.len(), 48);
         assert_eq!(fast_mesh.cutout_vertices.len(), 40);
+    }
+
+    #[test]
+    fn test_chunk_mesher_retains_compact_light_data() {
+        let registry = BlockRegistry::new();
+        let mesher = ChunkMesher::new(&registry);
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0, 0));
+
+        // Stone roof at y = 12 across the whole chunk
+        for z in 0..CHUNK_SIZE_Z {
+            for x in 0..CHUNK_SIZE_X {
+                chunk.set(x, 12, z, BlockId::STONE);
+            }
+        }
+        // Torch inside cave at (4, 5, 4)
+        chunk.set(4, 5, 4, BlockId::TORCH);
+
+        let mesh = mesher.mesh_chunk(&chunk);
+        let light_data = mesh
+            .light_data
+            .as_ref()
+            .expect("ChunkMesher must attach compact 4 KB light_data to ChunkMesh");
+        assert_eq!(light_data.len(), blockgame_core::chunk::CHUNK_VOLUME);
+
+        let sky_lv = blockgame_core::lighting::LightValue(light_data[Chunk::index(8, 13, 8)]);
+        assert_eq!(sky_lv.sun(), 15);
+        assert_eq!(sky_lv.block(), 0);
+
+        let dark_cave_lv = blockgame_core::lighting::LightValue(light_data[Chunk::index(14, 5, 14)]);
+        assert_eq!(dark_cave_lv.sun(), 0);
+        assert_eq!(dark_cave_lv.block(), 0);
+
+        let torch_adj_lv = blockgame_core::lighting::LightValue(light_data[Chunk::index(5, 5, 4)]);
+        assert_eq!(torch_adj_lv.sun(), 0);
+        assert_eq!(torch_adj_lv.block(), 13);
     }
 }
