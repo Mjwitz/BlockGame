@@ -182,6 +182,14 @@ _Avoid_: Running water, fluid stream, moving liquid
 A client-side visual preset (`Fancy` or `Fast`) in Settings that trades distant foliage detail and interior leaf transparency for higher frame rates on lower-end hardware without changing gameplay.
 _Avoid_: Quality preset, low graphics, detail level, LOD mode
 
+**Item Model**:
+The unified 3D visual form of an item—either a miniature block geometry or an extruded sprite—shared across first-person view, third-person characters, and dropped items in the world.
+_Avoid_: Hand sprite, item stub, 2D item overlay
+
+**First-Person Viewmodel**:
+The camera-relative 3D display of the player's empty stylized arm or active held Item Model rendered in front of the world without clipping into nearby blocks.
+_Avoid_: HUD hand, 2D hand overlay, screen-space arm
+
 ### Multiplayer & Moderation
 
 **Admin Panel**:
