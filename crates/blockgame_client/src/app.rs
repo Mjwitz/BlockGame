@@ -333,7 +333,10 @@ pub struct AppState {
     pub ui_pipeline: UiPipeline,
     pub ui_mesh: UiMesh,
     pub ui_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub item_model_cache: blockgame_render::ItemModelCache,
     pub item_drop_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub item_drop_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub item_drop_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub animal_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub monster_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub arrow_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
@@ -1711,6 +1714,8 @@ impl ApplicationHandler for BlockGameApp {
         pipeline.update_camera(&queue, &camera_uniform);
 
         let item_registry = Arc::new(ItemRegistry::new());
+        let item_model_cache =
+            blockgame_render::ItemModelCache::build(&atlas, &self.registry, &item_registry);
         let inventory = Inventory::starter_inventory();
         let crafting_manager = CraftingManager::new();
         let crafting_grid = CraftingGrid::new_2x2();
@@ -1828,8 +1833,15 @@ impl ApplicationHandler for BlockGameApp {
             ui_pipeline,
             ui_mesh: UiMesh::new(),
             ui_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new("Dynamic UI Mesh"),
+            item_model_cache,
             item_drop_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Item Drop Mesh",
+            ),
+            item_drop_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+                "Dynamic Item Drop Cutout Mesh",
+            ),
+            item_drop_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+                "Dynamic Item Drop Translucent Mesh",
             ),
             animal_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new("Dynamic Animal Mesh"),
             monster_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new("Dynamic Monster Mesh"),
@@ -9752,11 +9764,11 @@ impl BlockGameApp {
                     &state.ui_mesh.indices,
                 );
 
-                // Upload dynamic 3D Item Drops mesh
+                // Upload dynamic 3D Item Drops meshes across opaque, cutout, and translucent passes
                 if !state.world_manager.item_drops.is_empty() {
-                    let drops_mesh = blockgame_render::build_item_drops_mesh(
+                    let drops_mesh = blockgame_render::build_item_drops_mesh_from_cache(
                         &state.world_manager.item_drops,
-                        &state.item_registry,
+                        &state.item_model_cache,
                     );
                     state.item_drop_dynamic_mesh.update(
                         &state.device,
@@ -9764,8 +9776,22 @@ impl BlockGameApp {
                         &drops_mesh.vertices,
                         &drops_mesh.indices,
                     );
+                    state.item_drop_cutout_dynamic_mesh.update(
+                        &state.device,
+                        &state.queue,
+                        &drops_mesh.cutout_vertices,
+                        &drops_mesh.cutout_indices,
+                    );
+                    state.item_drop_translucent_dynamic_mesh.update(
+                        &state.device,
+                        &state.queue,
+                        &drops_mesh.water_vertices,
+                        &drops_mesh.water_indices,
+                    );
                 } else {
                     state.item_drop_dynamic_mesh.clear();
+                    state.item_drop_cutout_dynamic_mesh.clear();
+                    state.item_drop_translucent_dynamic_mesh.clear();
                 }
 
                 // Upload dynamic 3D Animals mesh
@@ -10134,12 +10160,13 @@ impl BlockGameApp {
                             Some(state.camera.position),
                         );
 
-                    // Render opaque 3D entities (animals, monsters, arrows, falling blocks, rotors)
+                    // Render opaque 3D entities (animals, monsters, arrows, falling blocks, rotors, item drops)
                     state.animal_dynamic_mesh.draw(&mut render_pass);
                     state.monster_dynamic_mesh.draw(&mut render_pass);
                     state.arrow_dynamic_mesh.draw(&mut render_pass);
                     state.falling_block_dynamic_mesh.draw(&mut render_pass);
                     state.wind_turbine_dynamic_mesh.draw(&mut render_pass);
+                    state.item_drop_dynamic_mesh.draw(&mut render_pass);
 
                     // Render alpha-cutout terrain (leaves, glass, flowers, tall grass, crops) and cutout item meshes
                     render_pass.set_pipeline(&state.pipeline.cutout_pipeline);
@@ -10153,8 +10180,8 @@ impl BlockGameApp {
                             Some(state.camera.position),
                         );
 
-                    // Render floating 3D item drops & held items (may use alpha-cutout item textures)
-                    state.item_drop_dynamic_mesh.draw(&mut render_pass);
+                    // Render cutout 3D item drops & held items
+                    state.item_drop_cutout_dynamic_mesh.draw(&mut render_pass);
                     state.player_held_items_dynamic_mesh.draw(&mut render_pass);
 
                     // Render 3D stylized low-poly player characters (dedicated vertex-colored pass)
@@ -10188,7 +10215,7 @@ impl BlockGameApp {
                         }
                     }
 
-                    // Render translucent water meshes after all opaque geometry
+                    // Render translucent water, ice, and translucent item drops after all opaque geometry
                     render_pass.set_pipeline(&state.pipeline.water_pipeline);
                     render_pass.set_bind_group(0, &state.pipeline.camera_bind_group, &[]);
                     render_pass.set_bind_group(1, &state.pipeline.texture_bind_group, &[]);
@@ -10199,6 +10226,7 @@ impl BlockGameApp {
                             Some(&frustum),
                             Some(state.camera.position),
                         );
+                    state.item_drop_translucent_dynamic_mesh.draw(&mut render_pass);
                 }
 
                 // Live 3D Character Creator Turntable Preview Pass (sub-viewport on left side)

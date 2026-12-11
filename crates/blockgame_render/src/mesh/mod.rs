@@ -1918,318 +1918,79 @@ fn ao_factor(ao_level: u8) -> f32 {
     }
 }
 
+static DEFAULT_ITEM_MODEL_CACHE: std::sync::OnceLock<crate::item_model::ItemModelCache> =
+    std::sync::OnceLock::new();
+
+/// Builds a dynamic 3D mesh for dropped items from a shared `ItemModelCache` across
+/// opaque, cutout, and translucent (`water_*`) streams, sampling world light per drop.
+pub fn build_item_drops_mesh_from_cache_lit<F>(
+    item_drops: &[blockgame_core::entity::ItemDrop],
+    cache: &crate::item_model::ItemModelCache,
+    mut sample_light: F,
+) -> ChunkMesh
+where
+    F: FnMut(glam::Vec3) -> [f32; 2],
+{
+    let mut mesh = ChunkMesh::new();
+
+    for drop in item_drops {
+        if drop.item.is_empty() {
+            continue;
+        }
+        let Some(model) = cache.get(drop.item.item_id) else {
+            continue;
+        };
+
+        let center = drop.position + glam::Vec3::new(0.0, 0.15 + drop.visual_bob_y(), 0.0);
+        let angle = drop.age * 2.5;
+        let world_xform = glam::Mat4::from_translation(center)
+            * glam::Mat4::from_rotation_y(angle)
+            * model.display_preset.transforms().ground;
+        let light = sample_light(center);
+        model.append_transformed_to_chunk_mesh(&mut mesh, world_xform, light);
+    }
+
+    mesh
+}
+
+/// Builds a dynamic 3D mesh for dropped items from a shared `ItemModelCache` across
+/// opaque, cutout, and translucent streams using default drop lighting (`[1.0, 0.6]`,
+/// overridden to `[1.0, 1.0]` for emissive items).
+pub fn build_item_drops_mesh_from_cache(
+    item_drops: &[blockgame_core::entity::ItemDrop],
+    cache: &crate::item_model::ItemModelCache,
+) -> ChunkMesh {
+    build_item_drops_mesh_from_cache_lit(item_drops, cache, |_| [1.0, 0.6])
+}
+
 /// Builds a dynamic 3D mesh for dropped items floating and spinning in the world.
 pub fn build_item_drops_mesh(
     item_drops: &[blockgame_core::entity::ItemDrop],
     item_registry: &blockgame_core::item::ItemRegistry,
 ) -> ChunkMesh {
-    let mut mesh = ChunkMesh::new();
-
-    for drop in item_drops {
-        let def = match item_registry.get(drop.item.item_id) {
-            Some(d) => d,
-            None => continue,
-        };
-
-        let center = drop.position + glam::Vec3::new(0.0, 0.15 + drop.visual_bob_y(), 0.0);
-        let s = 0.13; // half size -> 0.26 block size
-        let angle = drop.age * 2.5;
-        let cos_a = angle.cos();
-        let sin_a = angle.sin();
-
-        // Rotate (dx, dz) around Y
-        let rotate_point = |dx: f32, dy: f32, dz: f32| -> [f32; 3] {
-            let rx = dx * cos_a - dz * sin_a;
-            let rz = dx * sin_a + dz * cos_a;
-            [center.x + rx, center.y + dy, center.z + rz]
-        };
-
-        let rotate_normal = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
-            let rx = nx * cos_a - nz * sin_a;
-            let rz = nx * sin_a + nz * cos_a;
-            [rx, ny, rz]
-        };
-
-        if drop.item.item_id == blockgame_core::item::ItemId::TORCH {
-            // Slender 3D Torch Model
-            let rw = 0.035; // width radius
-            let rh = 0.12; // height radius (total height ~0.24)
-            let light = [1.0, 1.0]; // Self-illuminated warm torch glow
-            let ao = 1.0;
-
-            let [u_min, v_min, u_max, v_max] = TextureAtlas::get_uv_bounds(13);
-            let u_width = u_max - u_min;
-            let v_height = v_max - v_min;
-
-            let u_side_left = u_min + u_width * (7.0 / 16.0);
-            let u_side_right = u_min + u_width * (9.0 / 16.0);
-            let v_side_top = v_min + v_height * (6.0 / 16.0);
-            let v_side_bottom = v_min + v_height * (16.0 / 16.0);
-
-            let side_uvs = [
-                [u_side_left, v_side_bottom],
-                [u_side_right, v_side_bottom],
-                [u_side_right, v_side_top],
-                [u_side_left, v_side_top],
-            ];
-
-            let u_top_left = u_min + u_width * (7.0 / 16.0);
-            let u_top_right = u_min + u_width * (9.0 / 16.0);
-            let v_top_min = v_min + v_height * (6.0 / 16.0);
-            let v_top_max = v_min + v_height * (8.0 / 16.0);
-
-            let top_uvs = [
-                [u_top_left, v_top_max],
-                [u_top_right, v_top_max],
-                [u_top_right, v_top_min],
-                [u_top_left, v_top_min],
-            ];
-
-            let mut add_torch_quad = |p: [[f32; 3]; 4], uvs: [[f32; 2]; 4], n: [f32; 3]| {
-                let start_idx = mesh.vertices.len() as u32;
-                for i in 0..4 {
-                    mesh.vertices.push(VoxelVertex {
-                        position: p[i],
-                        uv: uvs[i],
-                        normal: n,
-                        ao,
-                        light,
-                    });
-                }
-                mesh.indices.extend_from_slice(&[
-                    start_idx + 0,
-                    start_idx + 1,
-                    start_idx + 2,
-                    start_idx + 2,
-                    start_idx + 3,
-                    start_idx + 0,
-                ]);
-            };
-
-            // South (+Z)
-            add_torch_quad(
-                [
-                    rotate_point(-rw, -rh, rw),
-                    rotate_point(rw, -rh, rw),
-                    rotate_point(rw, rh, rw),
-                    rotate_point(-rw, rh, rw),
-                ],
-                side_uvs,
-                rotate_normal(0.0, 0.0, 1.0),
-            );
-            // North (-Z)
-            add_torch_quad(
-                [
-                    rotate_point(rw, -rh, -rw),
-                    rotate_point(-rw, -rh, -rw),
-                    rotate_point(-rw, rh, -rw),
-                    rotate_point(rw, rh, -rw),
-                ],
-                side_uvs,
-                rotate_normal(0.0, 0.0, -1.0),
-            );
-            // East (+X)
-            add_torch_quad(
-                [
-                    rotate_point(rw, -rh, rw),
-                    rotate_point(rw, -rh, -rw),
-                    rotate_point(rw, rh, -rw),
-                    rotate_point(rw, rh, rw),
-                ],
-                side_uvs,
-                rotate_normal(1.0, 0.0, 0.0),
-            );
-            // West (-X)
-            add_torch_quad(
-                [
-                    rotate_point(-rw, -rh, -rw),
-                    rotate_point(-rw, -rh, rw),
-                    rotate_point(-rw, rh, rw),
-                    rotate_point(-rw, rh, -rw),
-                ],
-                side_uvs,
-                rotate_normal(-1.0, 0.0, 0.0),
-            );
-            // Top (+Y)
-            add_torch_quad(
-                [
-                    rotate_point(-rw, rh, rw),
-                    rotate_point(rw, rh, rw),
-                    rotate_point(rw, rh, -rw),
-                    rotate_point(-rw, rh, -rw),
-                ],
-                top_uvs,
-                rotate_normal(0.0, 1.0, 0.0),
-            );
-            // Bottom (-Y)
-            add_torch_quad(
-                [
-                    rotate_point(-rw, -rh, -rw),
-                    rotate_point(rw, -rh, -rw),
-                    rotate_point(rw, -rh, rw),
-                    rotate_point(-rw, -rh, rw),
-                ],
-                top_uvs,
-                rotate_normal(0.0, -1.0, 0.0),
-            );
-            continue;
-        }
-
-        let [u_min, v_min, u_max, v_max] = TextureAtlas::get_uv_bounds(def.icon_tile as u16);
-        let uvs = [
-            [u_min, v_max],
-            [u_max, v_max],
-            [u_max, v_min],
-            [u_min, v_min],
-        ];
-
-        let light = [1.0, 0.6]; // Brightly lit dropped item
-        let ao = 1.0;
-
-        // Non-block items (Coal, Raw Iron, Raw Copper, Ingots, Diamonds, Sticks, Tools)
-        // render as a flat 2D floating item sprite spinning around the Y-axis (like Minecraft items).
-        if def.placeable_block.is_none() {
-            let iw = 0.15;
-            let ih = 0.15;
-
-            let mut add_flat_quad = |p: [[f32; 3]; 4], quad_uvs: [[f32; 2]; 4], n: [f32; 3]| {
-                let start_idx = mesh.vertices.len() as u32;
-                for i in 0..4 {
-                    mesh.vertices.push(VoxelVertex {
-                        position: p[i],
-                        uv: quad_uvs[i],
-                        normal: n,
-                        ao,
-                        light,
-                    });
-                }
-                mesh.indices.extend_from_slice(&[
-                    start_idx + 0,
-                    start_idx + 1,
-                    start_idx + 2,
-                    start_idx + 2,
-                    start_idx + 3,
-                    start_idx + 0,
-                ]);
-            };
-
-            // Front side (+Z)
-            add_flat_quad(
-                [
-                    rotate_point(-iw, -ih, 0.0),
-                    rotate_point(iw, -ih, 0.0),
-                    rotate_point(iw, ih, 0.0),
-                    rotate_point(-iw, ih, 0.0),
-                ],
-                uvs,
-                rotate_normal(0.0, 0.0, 1.0),
-            );
-
-            // Back side (-Z, reversed winding and flipped horizontal UV so it's not mirrored)
-            let back_uvs = [
-                [u_max, v_max],
-                [u_min, v_max],
-                [u_min, v_min],
-                [u_max, v_min],
-            ];
-            add_flat_quad(
-                [
-                    rotate_point(iw, -ih, 0.0),
-                    rotate_point(-iw, -ih, 0.0),
-                    rotate_point(-iw, ih, 0.0),
-                    rotate_point(iw, ih, 0.0),
-                ],
-                back_uvs,
-                rotate_normal(0.0, 0.0, -1.0),
-            );
-
-            continue;
-        }
-
-        let mut add_face = |p: [[f32; 3]; 4], n: [f32; 3]| {
-            let start_idx = mesh.vertices.len() as u32;
-            for i in 0..4 {
-                mesh.vertices.push(VoxelVertex {
-                    position: p[i],
-                    uv: uvs[i],
-                    normal: n,
-                    ao,
-                    light,
-                });
-            }
-            mesh.indices.extend_from_slice(&[
-                start_idx + 0,
-                start_idx + 1,
-                start_idx + 2,
-                start_idx + 2,
-                start_idx + 3,
-                start_idx + 0,
-            ]);
-        };
-
-        // PosZ
-        add_face(
-            [
-                rotate_point(-s, -s, s),
-                rotate_point(s, -s, s),
-                rotate_point(s, s, s),
-                rotate_point(-s, s, s),
-            ],
-            rotate_normal(0.0, 0.0, 1.0),
-        );
-        // NegZ
-        add_face(
-            [
-                rotate_point(s, -s, -s),
-                rotate_point(-s, -s, -s),
-                rotate_point(-s, s, -s),
-                rotate_point(s, s, -s),
-            ],
-            rotate_normal(0.0, 0.0, -1.0),
-        );
-        // PosX
-        add_face(
-            [
-                rotate_point(s, -s, s),
-                rotate_point(s, -s, -s),
-                rotate_point(s, s, -s),
-                rotate_point(s, s, s),
-            ],
-            rotate_normal(1.0, 0.0, 0.0),
-        );
-        // NegX
-        add_face(
-            [
-                rotate_point(-s, -s, -s),
-                rotate_point(-s, -s, s),
-                rotate_point(-s, s, s),
-                rotate_point(-s, s, -s),
-            ],
-            rotate_normal(-1.0, 0.0, 0.0),
-        );
-        // PosY
-        add_face(
-            [
-                rotate_point(-s, s, s),
-                rotate_point(s, s, s),
-                rotate_point(s, s, -s),
-                rotate_point(-s, s, -s),
-            ],
-            rotate_normal(0.0, 1.0, 0.0),
-        );
-        // NegY
-        add_face(
-            [
-                rotate_point(-s, -s, -s),
-                rotate_point(s, -s, -s),
-                rotate_point(s, -s, s),
-                rotate_point(-s, -s, s),
-            ],
-            rotate_normal(0.0, -1.0, 0.0),
-        );
+    if item_drops.is_empty() {
+        return ChunkMesh::new();
     }
-
-    mesh
+    let default_cache = DEFAULT_ITEM_MODEL_CACHE.get_or_init(|| {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let default_items = blockgame_core::item::ItemRegistry::new();
+        crate::item_model::ItemModelCache::build(&atlas, &block_reg, &default_items)
+    });
+    let needs_custom_cache = item_drops.iter().any(|d| {
+        !d.item.is_empty()
+            && default_cache.get(d.item.item_id).is_none()
+            && item_registry.get(d.item.item_id).is_some()
+    });
+    if needs_custom_cache {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let custom_cache =
+            crate::item_model::ItemModelCache::build(&atlas, &block_reg, item_registry);
+        build_item_drops_mesh_from_cache(item_drops, &custom_cache)
+    } else {
+        build_item_drops_mesh_from_cache(item_drops, default_cache)
+    }
 }
 
 #[inline]
@@ -4349,32 +4110,117 @@ mod tests {
         )];
 
         let mesh = build_item_drops_mesh(&drops, &item_registry);
-        // Mini cube has 6 faces (24 vertices, 36 indices)
+        // Mini cube has 6 faces (24 vertices, 36 indices) with directional log top/side textures
         assert_eq!(mesh.face_count(), 6);
         assert_eq!(mesh.vertices.len(), 24);
         assert_eq!(mesh.indices.len(), 36);
+        let top_uv = TextureAtlas::get_uv_bounds(7);
+        let top_vert = mesh.vertices.iter().find(|v| v.normal[1] > 0.9).unwrap();
+        assert!(top_vert.uv[0] >= top_uv[0] && top_vert.uv[0] <= top_uv[2]);
 
-        // Torch drop
+        // Torch drop is self-illuminated and non-empty
         let torch_drops = vec![blockgame_core::entity::ItemDrop::new(
             glam::Vec3::new(10.0, 5.0, 10.0),
             blockgame_core::item::ItemSlot::new(blockgame_core::item::ItemId::TORCH, 1),
         )];
         let torch_mesh = build_item_drops_mesh(&torch_drops, &item_registry);
-        assert_eq!(torch_mesh.face_count(), 6);
-        assert_eq!(torch_mesh.vertices.len(), 24);
-        assert_eq!(torch_mesh.indices.len(), 36);
-        // Torch drop is self-illuminated: light == [1.0, 1.0]
+        assert!(!torch_mesh.vertices.is_empty());
+        assert_eq!(torch_mesh.indices.len() % 3, 0);
         assert_eq!(torch_mesh.vertices[0].light, [1.0, 1.0]);
 
-        // Flat item drops (e.g. Coal, Raw Iron) have 2 faces (front & back: 8 vertices, 12 indices)
+        // Extruded 3D item drops (e.g. Coal) emit chunky 3D extruded geometry (> 2 faces, > 8 verts)
         let coal_drops = vec![blockgame_core::entity::ItemDrop::new(
             glam::Vec3::new(10.0, 5.0, 10.0),
             blockgame_core::item::ItemSlot::new(blockgame_core::item::ItemId::COAL, 1),
         )];
         let coal_mesh = build_item_drops_mesh(&coal_drops, &item_registry);
-        assert_eq!(coal_mesh.face_count(), 2);
-        assert_eq!(coal_mesh.vertices.len(), 8);
-        assert_eq!(coal_mesh.indices.len(), 12);
+        assert!(coal_mesh.face_count() > 2, "Extruded Coal drop must have >2 faces");
+        assert!(coal_mesh.vertices.len() > 8, "Extruded Coal drop must have >8 vertices");
+    }
+
+    #[test]
+    fn test_build_item_drops_mesh_from_cache_multi_stream_and_lighting() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = blockgame_core::item::ItemRegistry::new();
+        let cache = crate::item_model::ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let mut log_drop = blockgame_core::entity::ItemDrop::new(
+            glam::Vec3::new(1.0, 4.0, 2.0),
+            blockgame_core::item::ItemSlot::new(blockgame_core::item::ItemId::WOOD_LOG, 1),
+        );
+        log_drop.age = 0.0;
+
+        let glass_drop = blockgame_core::entity::ItemDrop::new(
+            glam::Vec3::new(3.0, 4.0, 2.0),
+            blockgame_core::item::ItemSlot::new(blockgame_core::item::ItemId::GLASS, 1),
+        );
+        let ice_drop = blockgame_core::entity::ItemDrop::new(
+            glam::Vec3::new(5.0, 4.0, 2.0),
+            blockgame_core::item::ItemSlot::new(blockgame_core::item::ItemId::ICE, 1),
+        );
+        let mut lantern_drop = blockgame_core::entity::ItemDrop::new(
+            glam::Vec3::new(7.0, 4.0, 2.0),
+            blockgame_core::item::ItemSlot::new(blockgame_core::item::ItemId::MINERS_LANTERN, 1),
+        );
+        lantern_drop.age = 0.5;
+        let pickaxe_drop = blockgame_core::entity::ItemDrop::new(
+            glam::Vec3::new(9.0, 4.0, 2.0),
+            blockgame_core::item::ItemSlot::new(blockgame_core::item::ItemId::DIAMOND_PICKAXE, 1),
+        );
+
+        let mesh = build_item_drops_mesh_from_cache_lit(
+            &[log_drop, glass_drop, ice_drop, lantern_drop, pickaxe_drop],
+            &cache,
+            |pos| if pos.x < 2.0 { [0.2, 0.1] } else { [0.5, 0.3] },
+        );
+
+        // Opaque stream holds Wood Log (24 verts) + Miner's Lantern + Diamond Pickaxe
+        assert!(mesh.vertices.len() > 24);
+        assert_eq!(mesh.indices.len() % 3, 0);
+
+        // Cutout stream holds Glass cube (24 verts, 36 indices)
+        assert_eq!(mesh.cutout_vertices.len(), 24);
+        assert_eq!(mesh.cutout_indices.len(), 36);
+
+        // Translucent stream holds Ice cube (24 verts, 36 indices)
+        assert_eq!(mesh.water_vertices.len(), 24);
+        assert_eq!(mesh.water_indices.len(), 36);
+
+        // Non-emissive Wood Log uses sampled light [0.2, 0.1]
+        assert_eq!(mesh.vertices[0].light, [0.2, 0.1]);
+
+        // Emissive Miner's Lantern overrides sampled light to [1.0, 1.0] and renders tile 568 (not Sea Lantern 238)
+        let uv_568 = (
+            (568u32 % 16) as f32 / 16.0,
+            (568u32 / 16) as f32 / 64.0,
+        );
+        let lantern_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| (v.position[0] - 7.0).abs() < 0.5)
+            .collect();
+        assert!(lantern_verts.len() > 24, "Miner's Lantern must be extruded sprite, not cube");
+        for v in lantern_verts {
+            assert_eq!(v.light, [1.0, 1.0]);
+            assert!(
+                v.uv[0] >= uv_568.0 && v.uv[0] <= uv_568.0 + 1.0 / 16.0
+                    && v.uv[1] >= uv_568.1 && v.uv[1] <= uv_568.1 + 1.0 / 64.0,
+                "Miner's Lantern drop must use tile 568, got UV {:?}",
+                v.uv
+            );
+        }
+
+        // Spinning age changes pickaxe drop positions across frames
+        let p0 = blockgame_core::entity::ItemDrop::new(
+            glam::Vec3::new(9.0, 4.0, 2.0),
+            blockgame_core::item::ItemSlot::new(blockgame_core::item::ItemId::DIAMOND_PICKAXE, 1),
+        );
+        let mut p1 = p0.clone();
+        p1.age = 0.7;
+        let m0 = build_item_drops_mesh_from_cache(&[p0], &cache);
+        let m1 = build_item_drops_mesh_from_cache(&[p1], &cache);
+        assert_ne!(m0.vertices[0].position, m1.vertices[0].position);
     }
 
     #[test]

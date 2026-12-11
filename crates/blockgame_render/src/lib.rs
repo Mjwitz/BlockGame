@@ -5,6 +5,7 @@ pub mod character_pipeline;
 pub mod controller_glyphs;
 pub mod day_night;
 pub mod font;
+pub mod item_model;
 pub mod mesh;
 pub mod pipeline;
 pub mod ui;
@@ -15,6 +16,10 @@ pub use controller_glyphs::{
     glyph_tile_id, ControllerFamily, GamepadButton, GlyphStyle, InputMode,
 };
 pub use camera::{Camera, CameraUniform, Frustum, FrustumPlane};
+pub use item_model::{
+    classify_display_preset, classify_item_model, extrude_sprite_tile, is_emissive_item,
+    DisplayPreset, DisplayTransforms, ItemModel, ItemModelCache, ItemModelKind,
+};
 pub use character_mesh::{
     build_character_rig_mesh, build_character_rig_mesh_lit, build_player_held_items_mesh,
     build_single_character_preview_mesh, compute_right_hand_transform, preview_camera_uniform,
@@ -24,9 +29,9 @@ pub use character_pipeline::CharacterPipeline;
 pub use day_night::DayNightCycle;
 pub use mesh::{
     build_animals_mesh, build_arrows_mesh, build_celestial_mesh, build_falling_blocks_mesh,
-    build_fishing_bobber_mesh, build_item_drops_mesh, build_monsters_mesh,
-    build_monsters_mesh_animated, build_wind_turbine_rotors_mesh, ChunkMesh, ChunkMesher,
-    VoxelVertex,
+    build_fishing_bobber_mesh, build_item_drops_mesh, build_item_drops_mesh_from_cache,
+    build_item_drops_mesh_from_cache_lit, build_monsters_mesh, build_monsters_mesh_animated,
+    build_wind_turbine_rotors_mesh, ChunkMesh, ChunkMesher, VoxelVertex,
 };
 pub use pipeline::{
     create_depth_texture, DynamicMeshBuffers, GpuMeshBuffers, VoxelPipeline, DEPTH_FORMAT,
