@@ -21,8 +21,9 @@ pub use item_model::{
     DisplayPreset, DisplayTransforms, ItemModel, ItemModelCache, ItemModelKind,
 };
 pub use character_mesh::{
-    build_character_rig_mesh, build_player_held_items_mesh, build_single_character_preview_mesh,
-    compute_right_hand_transform, preview_camera_uniform, CharacterMesh, CharacterVertex,
+    build_character_rig_mesh, build_character_rig_mesh_lit, build_player_held_items_mesh,
+    build_single_character_preview_mesh, compute_right_hand_transform, preview_camera_uniform,
+    CharacterMesh, CharacterVertex,
 };
 pub use character_pipeline::CharacterPipeline;
 pub use day_night::DayNightCycle;
