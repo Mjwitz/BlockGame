@@ -28,6 +28,7 @@ pub mod physics;
 pub mod player;
 pub mod power;
 pub mod raycast;
+pub mod recipe_browser;
 pub mod save;
 pub mod skills;
 pub mod storage;
@@ -82,7 +83,7 @@ pub use fishing::{
     FishingLureKind, FishingMinigameState, FishingRodKind, FishingTackleStats, MinigameStatus,
     ALL_FISH_SPECIES,
 };
-pub use item::{FoodDef, Inventory, ItemDef, ItemId, ItemRegistry, ItemSlot};
+pub use item::{FoodDef, Inventory, ItemCategory, ItemDef, ItemId, ItemRegistry, ItemSlot};
 pub use lighting::{calculate_chunk_lighting, ChunkLightMap, LightValue};
 pub use monster::{
     can_monster_spawn_at, compute_light_at, ArrowProjectile, MonsterEntity, MonsterKind,
@@ -104,6 +105,11 @@ pub use power::{
     BatteryState, CoalGeneratorState, ElectricFurnaceState, PowerNetworkSummary,
 };
 pub use raycast::{raycast_voxel, RaycastHit};
+pub use recipe_browser::{
+    evaluate_assist, pick_initial_recipe_index, transfer_to_cooking_pot, transfer_to_crafting_grid,
+    AssistStationRef, CraftingAssistAvailability, CraftingAssistEvaluation, RecipeModalEntry,
+    RecipeModalState, RequiredStation, TransferError, TransferOutcome,
+};
 pub use save::{
     delete_player_data, delete_saved_world, list_saved_players, list_saved_worlds, load_player_data,
     load_world_from_dir, load_world_metadata, parse_or_hash_seed, sanitize_folder_name,

@@ -1827,19 +1827,17 @@ pub async fn render_world_to_image(
         }
 
         let mut jei_ui_mesh = UiMesh::new();
-        let all_catalog: Vec<blockgame_core::item::ItemId> = item_registry
-            .all_items()
-            .into_iter()
-            .map(|def| def.id)
-            .collect();
+        let all_catalog = item_registry.catalog_items(blockgame_core::ItemCategory::All, "");
 
         let empty_jei_search = blockgame_core::TextInputState::new(64);
-        let jei_params = blockgame_render::ui::JeiParams {
+        let jei_params = blockgame_render::ui::RecipeBrowserParams {
             catalog_items: &all_catalog,
             page: 0,
             total_pages: 1,
             search_query: &empty_jei_search,
             search_focused: false,
+            active_tab: blockgame_core::ItemCategory::All,
+            search_active: false,
         };
 
         let display_recipe = blockgame_core::crafting::DisplayRecipe {
@@ -1860,6 +1858,7 @@ pub async fn render_world_to_image(
                 blockgame_core::item::ItemId::DIAMOND_PICKAXE,
                 1,
             ),
+            is_shapeless: false,
         };
 
         let modal_params = blockgame_render::ui::RecipeModalParams {
@@ -1868,6 +1867,12 @@ pub async fn render_world_to_image(
             recipe_index: 0,
             total_recipes: 1,
             is_usage_mode: false,
+            can_go_back: false,
+            assist_availability: blockgame_core::recipe_browser::CraftingAssistAvailability::Ready {
+                max_sets: 1,
+            },
+            missing_slots: [false; 9],
+            status_message: None,
         };
 
         // Position cursor over the output slot to highlight it and show tooltip
@@ -2105,18 +2110,16 @@ pub async fn render_world_to_image(
         furnace_state.max_burn_time = 80.0;
         furnace_state.cook_progress = 5.2;
 
-        let catalog: Vec<blockgame_core::item::ItemId> = item_registry
-            .all_items()
-            .into_iter()
-            .map(|def| def.id)
-            .collect();
+        let catalog = item_registry.catalog_items(blockgame_core::ItemCategory::All, "");
         let empty_jei_search = blockgame_core::TextInputState::new(64);
-        let jei_params = blockgame_render::ui::JeiParams {
+        let jei_params = blockgame_render::ui::RecipeBrowserParams {
             catalog_items: &catalog,
             page: 0,
             total_pages: ((catalog.len() + 47) / 48).max(1),
             search_query: &empty_jei_search,
             search_focused: false,
+            active_tab: blockgame_core::ItemCategory::All,
+            search_active: false,
         };
 
         let slot_size = UiBuilder::SLOT_SIZE;

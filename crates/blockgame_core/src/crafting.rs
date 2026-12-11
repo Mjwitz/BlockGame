@@ -416,6 +416,12 @@ pub struct DisplayRecipe {
     pub category: RecipeCategory,
     pub inputs: [Option<ItemId>; 9],
     pub output: ItemSlot,
+    pub is_shapeless: bool,
+}
+
+impl DisplayRecipe {
+    /// Display grid indices forming the top-left 2x2 quadrant of the 3x3 display layout.
+    pub const TOP_LEFT_2X2: [usize; 4] = [0, 1, 3, 4];
 }
 
 #[derive(Debug, Clone)]
@@ -471,12 +477,15 @@ impl Recipe {
                 output,
             } => {
                 let mut grid = [None; 9];
-                for (i, &inp) in inputs.iter().take(9).enumerate() {
-                    grid[i] = Some(inp);
-                }
                 let category = if inputs.len() <= 4 {
+                    for (i, &inp) in inputs.iter().enumerate() {
+                        grid[DisplayRecipe::TOP_LEFT_2X2[i]] = Some(inp);
+                    }
                     RecipeCategory::Crafting2x2
                 } else {
+                    for (i, &inp) in inputs.iter().take(9).enumerate() {
+                        grid[i] = Some(inp);
+                    }
                     RecipeCategory::Crafting3x3
                 };
                 DisplayRecipe {
@@ -484,6 +493,7 @@ impl Recipe {
                     category,
                     inputs: grid,
                     output: *output,
+                    is_shapeless: true,
                 }
             }
             Recipe::Shaped {
@@ -511,6 +521,7 @@ impl Recipe {
                     category,
                     inputs: grid,
                     output: *output,
+                    is_shapeless: false,
                 }
             }
             Recipe::Smelting {
@@ -525,6 +536,7 @@ impl Recipe {
                     category: RecipeCategory::Smelting,
                     inputs: grid,
                     output: *output,
+                    is_shapeless: false,
                 }
             }
             Recipe::CookingPot {
@@ -534,13 +546,14 @@ impl Recipe {
             } => {
                 let mut grid = [None; 9];
                 for (i, &inp) in inputs.iter().take(4).enumerate() {
-                    grid[i] = Some(inp);
+                    grid[DisplayRecipe::TOP_LEFT_2X2[i]] = Some(inp);
                 }
                 DisplayRecipe {
                     name,
                     category: RecipeCategory::CookingPot,
                     inputs: grid,
                     output: *output,
+                    is_shapeless: false,
                 }
             }
         }
