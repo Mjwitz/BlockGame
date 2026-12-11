@@ -6027,6 +6027,10 @@ impl BlockGameApp {
 
                 // Search Bar text entry when focused
                 if state.jei_search_focused && state.inventory_open {
+                    if matches!(key, KeyCode::ShiftLeft | KeyCode::ShiftRight) {
+                        state.shift_down = pressed;
+                        return;
+                    }
                     if pressed {
                         if key == KeyCode::Escape || is_enter_key(key) {
                             state.jei_search_focused = false;
@@ -12511,6 +12515,7 @@ fn open_recipe_modal_for_item(
     is_usage_mode: bool,
     push_history: bool,
 ) {
+    state.jei_search_focused = false;
     let recipes = if is_usage_mode {
         state.crafting_manager.get_recipes_using_input(target_item)
     } else {
@@ -12669,7 +12674,10 @@ fn handle_recipe_modal_click(state: &mut AppState, is_right_click: bool) -> bool
         }
         RecipeModalHit::AssistButton => {
             if !is_right_click {
-                execute_recipe_modal_assist(state, state.shift_down);
+                execute_recipe_modal_assist(
+                    state,
+                    state.shift_down || state.modifiers.shift_key(),
+                );
             }
         }
         RecipeModalHit::Inside => {}
@@ -12718,6 +12726,7 @@ fn handle_jei_panel_click(state: &mut AppState, is_right_click: bool) -> bool {
             state.jei_search_focused = true;
         }
         RecipeBrowserHit::ItemSlot(slot_in_page) => {
+            state.jei_search_focused = false;
             let slot_idx = state.jei_page * items_per_page + slot_in_page;
             if slot_idx < catalog.len() {
                 let clicked_id = catalog[slot_idx];
