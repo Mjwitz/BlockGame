@@ -567,6 +567,96 @@ fn append_stream(
     dst_idxs.extend(src_idxs.iter().map(|&i| i + base));
 }
 
+fn append_local_quad(
+    vertices: &mut Vec<VoxelVertex>,
+    indices: &mut Vec<u32>,
+    positions: [[f32; 3]; 4],
+    uv_bounds: [f32; 4],
+    normal: [f32; 3],
+    ao: f32,
+    light: [f32; 2],
+) {
+    let [u_min, v_min, u_max, v_max] = uv_bounds;
+    let uvs = [
+        [u_min, v_max],
+        [u_max, v_max],
+        [u_max, v_min],
+        [u_min, v_min],
+    ];
+    let base = vertices.len() as u32;
+    for i in 0..4 {
+        vertices.push(VoxelVertex {
+            position: positions[i],
+            uv: uvs[i],
+            normal,
+            ao,
+            light,
+        });
+    }
+    indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 3, base]);
+}
+
+fn append_local_box_with_uvs<F>(
+    vertices: &mut Vec<VoxelVertex>,
+    indices: &mut Vec<u32>,
+    min: [f32; 3],
+    max: [f32; 3],
+    light: [f32; 2],
+    mut face_uv_bounds: F,
+) where
+    F: FnMut(Direction) -> [f32; 4],
+{
+    let [x0, y0, z0] = min;
+    let [x1, y1, z1] = max;
+
+    for dir in Direction::ALL {
+        let uv_bounds = face_uv_bounds(dir);
+        let normal = dir.normal_f32();
+        let (positions, ao) = match dir {
+            Direction::PosY => (
+                [[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]],
+                1.0_f32,
+            ),
+            Direction::NegY => (
+                [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+                0.75_f32,
+            ),
+            Direction::PosZ => (
+                [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+                0.92_f32,
+            ),
+            Direction::NegZ => (
+                [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+                0.92_f32,
+            ),
+            Direction::PosX => (
+                [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+                0.85_f32,
+            ),
+            Direction::NegX => (
+                [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+                0.85_f32,
+            ),
+        };
+        append_local_quad(vertices, indices, positions, uv_bounds, normal, ao, light);
+    }
+}
+
+fn append_local_box<F>(
+    vertices: &mut Vec<VoxelVertex>,
+    indices: &mut Vec<u32>,
+    min: [f32; 3],
+    max: [f32; 3],
+    light: [f32; 2],
+    mut face_tile: F,
+) where
+    F: FnMut(Direction) -> u16,
+{
+    append_local_box_with_uvs(vertices, indices, min, max, light, |dir| {
+        TextureAtlas::get_uv_bounds(face_tile(dir))
+    });
+}
+
 fn build_full_block_geometry(
     block_registry: &BlockRegistry,
     block_id: BlockId,
@@ -574,86 +664,514 @@ fn build_full_block_geometry(
 ) -> (Vec<VoxelVertex>, Vec<u32>) {
     let mut vertices = Vec::with_capacity(24);
     let mut indices = Vec::with_capacity(36);
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.5, -0.5, -0.5],
+        [0.5, 0.5, 0.5],
+        default_light,
+        |dir| block_registry.get_texture(block_id, dir),
+    );
+    (vertices, indices)
+}
 
-    for dir in Direction::ALL {
-        let tile_id = block_registry.get_texture(block_id, dir);
-        let [u_min, v_min, u_max, v_max] = TextureAtlas::get_uv_bounds(tile_id);
-        let uvs = [
-            [u_min, v_max],
-            [u_max, v_max],
-            [u_max, v_min],
-            [u_min, v_min],
-        ];
-        let normal = dir.normal_f32();
-        let (positions, ao) = match dir {
-            Direction::PosY => (
+fn build_stairs_geometry(
+    block_registry: &BlockRegistry,
+    block_id: BlockId,
+    default_light: [f32; 2],
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(48);
+    let mut indices = Vec::with_capacity(72);
+    // Bottom half slab
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.5, -0.5, -0.5],
+        [0.5, 0.0, 0.5],
+        default_light,
+        |dir| block_registry.get_texture(block_id, dir),
+    );
+    // Upper back step (descends toward +Z so stairs display their stepped profile)
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.5, 0.0, -0.5],
+        [0.5, 0.5, 0.0],
+        default_light,
+        |dir| block_registry.get_texture(block_id, dir),
+    );
+    (vertices, indices)
+}
+
+fn build_oak_fence_geometry(
+    block_registry: &BlockRegistry,
+    default_light: [f32; 2],
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(96);
+    let mut indices = Vec::with_capacity(144);
+    let tile_for = |dir| block_registry.get_texture(BlockId::OAK_FENCE, dir);
+
+    // Two vertical oak posts (4/16 = 0.25 wide, full unit height [-0.5, +0.5])
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.375, -0.5, -0.125],
+        [-0.125, 0.5, 0.125],
+        default_light,
+        tile_for,
+    );
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [0.125, -0.5, -0.125],
+        [0.375, 0.5, 0.125],
+        default_light,
+        tile_for,
+    );
+
+    // Upper and lower horizontal connecting rails (2/16 = 0.125 thick, matching mesh/mod.rs heights)
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.5, 0.25, -0.0625],
+        [0.5, 0.4375, 0.0625],
+        default_light,
+        tile_for,
+    );
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.5, -0.125, -0.0625],
+        [0.5, 0.0625, 0.0625],
+        default_light,
+        tile_for,
+    );
+
+    (vertices, indices)
+}
+
+fn tile_sub_uv_bounds(tile_id: u16, px0: f32, py0: f32, px1: f32, py1: f32) -> [f32; 4] {
+    let tile_px_x = (tile_id as u32 % ATLAS_TILES_PER_ROW) * TILE_SIZE;
+    let tile_px_y = (tile_id as u32 / ATLAS_TILES_PER_ROW) * TILE_SIZE;
+    let eps = 0.02_f32;
+    [
+        (tile_px_x as f32 + px0 + eps) / ATLAS_WIDTH as f32,
+        (tile_px_y as f32 + py0 + eps) / ATLAS_HEIGHT as f32,
+        (tile_px_x as f32 + px1 - eps) / ATLAS_WIDTH as f32,
+        (tile_px_y as f32 + py1 - eps) / ATLAS_HEIGHT as f32,
+    ]
+}
+
+fn build_torch_geometry(default_light: [f32; 2]) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(72);
+    let mut indices = Vec::with_capacity(108);
+    let tile = 13u16;
+
+    // 1. Slender wooden shaft (2/16 x 10/16 x 2/16, matching placed world post width)
+    let shaft_side = tile_sub_uv_bounds(tile, 14.0, 13.0, 18.0, 32.0);
+    let shaft_top = tile_sub_uv_bounds(tile, 14.0, 13.0, 18.0, 17.0);
+    let shaft_bot = tile_sub_uv_bounds(tile, 14.0, 28.0, 18.0, 32.0);
+    append_local_box_with_uvs(
+        &mut vertices,
+        &mut indices,
+        [-0.0625, -0.5, -0.0625],
+        [0.0625, 0.125, 0.0625],
+        default_light,
+        |dir| match dir {
+            Direction::PosY => shaft_top,
+            Direction::NegY => shaft_bot,
+            _ => shaft_side,
+        },
+    );
+
+    // 2. Volumetric flame head (3/16 x 9/32 x 3/16) with glowing core on all faces
+    let flame_side = tile_sub_uv_bounds(tile, 13.0, 4.0, 19.0, 13.0);
+    let flame_top = tile_sub_uv_bounds(tile, 14.0, 4.0, 18.0, 8.0);
+    let flame_bot = tile_sub_uv_bounds(tile, 13.0, 9.0, 19.0, 13.0);
+    append_local_box_with_uvs(
+        &mut vertices,
+        &mut indices,
+        [-0.09375, 0.125, -0.09375],
+        [0.09375, 0.40625, 0.09375],
+        default_light,
+        |dir| match dir {
+            Direction::PosY => flame_top,
+            Direction::NegY => flame_bot,
+            _ => flame_side,
+        },
+    );
+
+    // 3. Upper flame tip tongue (2/16 x 2/32 x 2/16)
+    let tip_uv = tile_sub_uv_bounds(tile, 14.0, 3.0, 18.0, 5.0);
+    let tip_bot = tile_sub_uv_bounds(tile, 14.0, 4.0, 18.0, 6.0);
+    append_local_box_with_uvs(
+        &mut vertices,
+        &mut indices,
+        [-0.0625, 0.40625, -0.0625],
+        [0.0625, 0.46875, 0.0625],
+        default_light,
+        |dir| match dir {
+            Direction::NegY => tip_bot,
+            _ => tip_uv,
+        },
+    );
+
+    (vertices, indices)
+}
+
+fn build_bed_geometry(
+    block_registry: &BlockRegistry,
+    default_light: [f32; 2],
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(136);
+    let mut indices = Vec::with_capacity(204);
+
+    let side_tile = block_registry.get_texture(BlockId::BED, Direction::PosZ); // 318
+    let bottom_tile = block_registry.get_texture(BlockId::BED, Direction::NegY); // 10
+
+    let emit_half = |verts: &mut Vec<VoxelVertex>,
+                     idxs: &mut Vec<u32>,
+                     z0: f32,
+                     z1: f32,
+                     top_tile: u16,
+                     skip_seam: Direction| {
+        let [x0, y0, x1, y1] = [-0.25_f32, -0.06_f32, 0.25_f32, 0.18_f32];
+        for dir in Direction::ALL {
+            if dir == skip_seam {
+                continue;
+            }
+            let tile_id = match dir {
+                Direction::PosY => top_tile,
+                Direction::NegY => bottom_tile,
+                _ => side_tile,
+            };
+            let normal = dir.normal_f32();
+            let (positions, ao) = match dir {
+                Direction::PosY => ([[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], 1.0),
+                Direction::NegY => ([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], 0.75),
+                Direction::PosZ => ([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], 0.92),
+                Direction::NegZ => ([[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], 0.92),
+                Direction::PosX => ([[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], 0.85),
+                Direction::NegX => ([[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], 0.85),
+            };
+            append_local_quad(
+                verts,
+                idxs,
+                positions,
+                TextureAtlas::get_uv_bounds(tile_id),
+                normal,
+                ao,
+                default_light,
+            );
+        }
+    };
+
+    // Head half (-Z: white pillow & folded sheet top tile 342) and foot half (+Z: red blanket tile 343)
+    emit_half(&mut vertices, &mut indices, -0.48, 0.0, 342, Direction::PosZ);
+    emit_half(&mut vertices, &mut indices, 0.0, 0.48, 343, Direction::NegZ);
+
+    // 4 outer corner oak legs (tile 10)
+    let legs = [
+        (-0.25, -0.15, -0.48, -0.38),
+        (0.15, 0.25, -0.48, -0.38),
+        (-0.25, -0.15, 0.38, 0.48),
+        (0.15, 0.25, 0.38, 0.48),
+    ];
+    for (lx0, lx1, lz0, lz1) in legs {
+        append_local_box(
+            &mut vertices,
+            &mut indices,
+            [lx0, -0.18, lz0],
+            [lx1, -0.06, lz1],
+            default_light,
+            |_| bottom_tile,
+        );
+    }
+
+    (vertices, indices)
+}
+
+fn build_solar_panel_geometry(
+    block_registry: &BlockRegistry,
+    block_id: BlockId,
+    default_light: [f32; 2],
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(48);
+    let mut indices = Vec::with_capacity(72);
+
+    let top_tile = block_registry.get_texture(block_id, Direction::PosY);
+    let base_tile = block_registry.get_texture(block_id, Direction::NegY);
+    let side_tile = block_registry.get_texture(block_id, Direction::PosZ);
+
+    // Centered vertically around y = 0 (total world height 0.38 -> y in [-0.19, +0.19])
+    // 1. Support pedestal base (0.30..0.70 horizontally, 0.00..0.22 vertically)
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.20, -0.19, -0.20],
+        [0.20, 0.03, 0.20],
+        default_light,
+        |dir| match dir {
+            Direction::PosY | Direction::NegY => base_tile,
+            _ => side_tile,
+        },
+    );
+
+    // 2. Slim photovoltaic collector slab on top (0.03..0.97 horizontally, 0.22..0.38 vertically)
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.47, 0.03, -0.47],
+        [0.47, 0.19, 0.47],
+        default_light,
+        |dir| match dir {
+            Direction::PosY => top_tile,
+            Direction::NegY => base_tile,
+            _ => side_tile,
+        },
+    );
+
+    (vertices, indices)
+}
+
+fn build_wind_turbine_geometry(
+    block_registry: &BlockRegistry,
+    default_light: [f32; 2],
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(288);
+    let mut indices = Vec::with_capacity(432);
+
+    let hub_tile = block_registry.get_texture(BlockId::WIND_TURBINE, Direction::PosZ); // 415
+    let alloy_tile = block_registry.get_texture(BlockId::WIND_TURBINE, Direction::PosY); // 416
+    let base_tile = block_registry.get_texture(BlockId::WIND_TURBINE, Direction::NegY); // 425
+    let plinth_side_tile = 414u16;
+    let copper_tile = 410u16;
+
+    // 1. Base plinth (centered at bottom y in [-0.48, -0.38])
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.20, -0.48, -0.20],
+        [0.20, -0.38, 0.20],
+        default_light,
+        |dir| match dir {
+            Direction::PosY => base_tile,
+            Direction::NegY => copper_tile,
+            _ => plinth_side_tile,
+        },
+    );
+
+    // 2. Copper power output collar
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.11, -0.38, -0.11],
+        [0.11, -0.31, 0.11],
+        default_light,
+        |dir| match dir {
+            Direction::PosY => base_tile,
+            _ => copper_tile,
+        },
+    );
+
+    // 3. Tapered two-stage steel mast (lower [-0.31, -0.06], upper [-0.06, 0.14])
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.075, -0.31, -0.075],
+        [0.075, -0.06, 0.075],
+        default_light,
+        |dir| match dir {
+            Direction::NegY => base_tile,
+            _ => alloy_tile,
+        },
+    );
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.055, -0.06, -0.055],
+        [0.055, 0.14, 0.055],
+        default_light,
+        |dir| match dir {
+            Direction::NegY => base_tile,
+            _ => alloy_tile,
+        },
+    );
+
+    // 4. Aerodynamic nacelle housing oriented toward +Z
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.10, 0.11, -0.18],
+        [0.10, 0.25, 0.14],
+        default_light,
+        |dir| match dir {
+            Direction::PosZ => hub_tile,
+            Direction::NegY => base_tile,
+            _ => alloy_tile,
+        },
+    );
+
+    // 5. Central nose spinner hub (+Z front of nacelle)
+    let hub_cy = 0.18_f32;
+    let hub_cz = 0.18_f32;
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.055, hub_cy - 0.055, 0.14],
+        [0.055, hub_cy + 0.055, 0.22],
+        default_light,
+        |_| hub_tile,
+    );
+
+    // 6. Three 120-degree-spaced aerodynamic rotor blades around (0.0, hub_cy, hub_cz)
+    let blade_uv = TextureAtlas::get_uv_bounds(alloy_tile);
+    let append_rot_box = |verts: &mut Vec<VoxelVertex>,
+                          idxs: &mut Vec<u32>,
+                          angle: f32,
+                          min: [f32; 3],
+                          max: [f32; 3]| {
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+        let xform = |lx: f32, ly: f32, lz: f32| -> [f32; 3] {
+            [
+                lx * cos_a - ly * sin_a,
+                hub_cy + lx * sin_a + ly * cos_a,
+                hub_cz + lz,
+            ]
+        };
+        let xform_n = |nx: f32, ny: f32, nz: f32| -> [f32; 3] {
+            [nx * cos_a - ny * sin_a, nx * sin_a + ny * cos_a, nz]
+        };
+        let [lx0, ly0, lz0] = min;
+        let [lx1, ly1, lz1] = max;
+        let faces = [
+            (
+                xform_n(0.0, 0.0, 1.0),
                 [
-                    [-0.5, 0.5, 0.5],
-                    [0.5, 0.5, 0.5],
-                    [0.5, 0.5, -0.5],
-                    [-0.5, 0.5, -0.5],
+                    xform(lx0, ly0, lz1),
+                    xform(lx1, ly0, lz1),
+                    xform(lx1, ly1, lz1),
+                    xform(lx0, ly1, lz1),
+                ],
+                0.92_f32,
+            ),
+            (
+                xform_n(0.0, 0.0, -1.0),
+                [
+                    xform(lx1, ly0, lz0),
+                    xform(lx0, ly0, lz0),
+                    xform(lx0, ly1, lz0),
+                    xform(lx1, ly1, lz0),
+                ],
+                0.92_f32,
+            ),
+            (
+                xform_n(1.0, 0.0, 0.0),
+                [
+                    xform(lx1, ly0, lz1),
+                    xform(lx1, ly0, lz0),
+                    xform(lx1, ly1, lz0),
+                    xform(lx1, ly1, lz1),
+                ],
+                0.85_f32,
+            ),
+            (
+                xform_n(-1.0, 0.0, 0.0),
+                [
+                    xform(lx0, ly0, lz0),
+                    xform(lx0, ly0, lz1),
+                    xform(lx0, ly1, lz1),
+                    xform(lx0, ly1, lz0),
+                ],
+                0.85_f32,
+            ),
+            (
+                xform_n(0.0, 1.0, 0.0),
+                [
+                    xform(lx0, ly1, lz1),
+                    xform(lx1, ly1, lz1),
+                    xform(lx1, ly1, lz0),
+                    xform(lx0, ly1, lz0),
                 ],
                 1.0_f32,
             ),
-            Direction::NegY => (
+            (
+                xform_n(0.0, -1.0, 0.0),
                 [
-                    [-0.5, -0.5, -0.5],
-                    [0.5, -0.5, -0.5],
-                    [0.5, -0.5, 0.5],
-                    [-0.5, -0.5, 0.5],
+                    xform(lx0, ly0, lz0),
+                    xform(lx1, ly0, lz0),
+                    xform(lx1, ly0, lz1),
+                    xform(lx0, ly0, lz1),
                 ],
                 0.75_f32,
             ),
-            Direction::PosZ => (
-                [
-                    [-0.5, -0.5, 0.5],
-                    [0.5, -0.5, 0.5],
-                    [0.5, 0.5, 0.5],
-                    [-0.5, 0.5, 0.5],
-                ],
-                0.92_f32,
-            ),
-            Direction::NegZ => (
-                [
-                    [0.5, -0.5, -0.5],
-                    [-0.5, -0.5, -0.5],
-                    [-0.5, 0.5, -0.5],
-                    [0.5, 0.5, -0.5],
-                ],
-                0.92_f32,
-            ),
-            Direction::PosX => (
-                [
-                    [0.5, -0.5, 0.5],
-                    [0.5, -0.5, -0.5],
-                    [0.5, 0.5, -0.5],
-                    [0.5, 0.5, 0.5],
-                ],
-                0.85_f32,
-            ),
-            Direction::NegX => (
-                [
-                    [-0.5, -0.5, -0.5],
-                    [-0.5, -0.5, 0.5],
-                    [-0.5, 0.5, 0.5],
-                    [-0.5, 0.5, -0.5],
-                ],
-                0.85_f32,
-            ),
-        };
-
-        let base = vertices.len() as u32;
-        for i in 0..4 {
-            vertices.push(VoxelVertex {
-                position: positions[i],
-                uv: uvs[i],
-                normal,
-                ao,
-                light: default_light,
-            });
+        ];
+        for (normal, positions, ao) in faces {
+            append_local_quad(verts, idxs, positions, blade_uv, normal, ao, default_light);
         }
-        indices.extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 3, base]);
+    };
+
+    for b in 0..3 {
+        let angle = (b as f32) * (std::f32::consts::TAU / 3.0);
+        // Inner root blade segment
+        append_rot_box(
+            &mut vertices,
+            &mut indices,
+            angle,
+            [-0.036, 0.045, -0.015],
+            [0.036, 0.18, 0.015],
+        );
+        // Tapered outer blade tip
+        append_rot_box(
+            &mut vertices,
+            &mut indices,
+            angle,
+            [-0.024, 0.18, -0.012],
+            [0.024, 0.30, 0.012],
+        );
     }
+
+    (vertices, indices)
+}
+
+fn build_cable_geometry(
+    block_registry: &BlockRegistry,
+    block_id: BlockId,
+    hub_half: f32,
+    arm_half: f32,
+    default_light: [f32; 2],
+) -> (Vec<VoxelVertex>, Vec<u32>) {
+    let mut vertices = Vec::with_capacity(72);
+    let mut indices = Vec::with_capacity(108);
+    let tile_for = |dir| block_registry.get_texture(block_id, dir);
+
+    // Central junction hub
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-hub_half, -hub_half, -hub_half],
+        [hub_half, hub_half, hub_half],
+        default_light,
+        tile_for,
+    );
+    // Left and right conduit arms spanning [-0.5, +0.5] along X
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [-0.5, -arm_half, -arm_half],
+        [-hub_half, arm_half, arm_half],
+        default_light,
+        tile_for,
+    );
+    append_local_box(
+        &mut vertices,
+        &mut indices,
+        [hub_half, -arm_half, -arm_half],
+        [0.5, arm_half, arm_half],
+        default_light,
+        tile_for,
+    );
 
     (vertices, indices)
 }
@@ -701,10 +1219,49 @@ fn build_item_model_from_def(
         }
         ItemModelKind::ShapedBlock(block_id) => {
             if block_id == BlockId::TORCH {
-                let (mut verts, idxs) = extrude_sprite_tile(atlas, def.icon_tile as u16);
-                for v in &mut verts {
-                    v.light = default_light;
-                }
+                let (verts, idxs) = build_torch_geometry(default_light);
+                opaque_vertices = verts;
+                opaque_indices = idxs;
+            } else if block_id.is_stairs() {
+                let (verts, idxs) =
+                    build_stairs_geometry(block_registry, block_id, default_light);
+                opaque_vertices = verts;
+                opaque_indices = idxs;
+            } else if block_id == BlockId::OAK_FENCE {
+                let (verts, idxs) = build_oak_fence_geometry(block_registry, default_light);
+                opaque_vertices = verts;
+                opaque_indices = idxs;
+            } else if block_id == BlockId::BED {
+                let (verts, idxs) = build_bed_geometry(block_registry, default_light);
+                opaque_vertices = verts;
+                opaque_indices = idxs;
+            } else if block_id.is_solar_panel() {
+                let (verts, idxs) =
+                    build_solar_panel_geometry(block_registry, block_id, default_light);
+                opaque_vertices = verts;
+                opaque_indices = idxs;
+            } else if block_id == BlockId::WIND_TURBINE {
+                let (verts, idxs) = build_wind_turbine_geometry(block_registry, default_light);
+                opaque_vertices = verts;
+                opaque_indices = idxs;
+            } else if block_id.is_cable() {
+                let (verts, idxs) = build_cable_geometry(
+                    block_registry,
+                    block_id,
+                    0.14,
+                    0.10,
+                    default_light,
+                );
+                opaque_vertices = verts;
+                opaque_indices = idxs;
+            } else if block_id == BlockId::STORAGE_CABLE {
+                let (verts, idxs) = build_cable_geometry(
+                    block_registry,
+                    block_id,
+                    0.13,
+                    0.09,
+                    default_light,
+                );
                 opaque_vertices = verts;
                 opaque_indices = idxs;
             } else {
@@ -1200,6 +1757,11 @@ mod tests {
         for id in [
             ItemId::POPPY,
             ItemId::DANDELION,
+            ItemId::BLUE_ORCHID,
+            ItemId::ALLIUM,
+            ItemId::ORANGE_TULIP,
+            ItemId::PINK_TULIP,
+            ItemId::OXEYE_DAISY,
             ItemId::TALL_GRASS,
             ItemId::SEAGRASS,
             ItemId::SUGAR_CANE,
@@ -1214,6 +1776,7 @@ mod tests {
                 "{:?} must be ExtrudedSprite",
                 id
             );
+            assert_eq!(m.display_preset, DisplayPreset::Generated);
             let span = m
                 .opaque_vertices
                 .iter()
@@ -1231,7 +1794,36 @@ mod tests {
             );
         }
 
-        // Shaped blocks classify cleanly with non-empty placeholder geometry
+        for crop_block in [
+            BlockId::WHEAT_0,
+            BlockId::WHEAT_3,
+            BlockId::CARROTS_0,
+            BlockId::POTATOES_0,
+            BlockId::TOMATOES_0,
+            BlockId::MELON_STEM_0,
+            BlockId::PUMPKIN_STEM_0,
+        ] {
+            let synth = ItemDef {
+                id: ItemId::WHEAT_SEEDS,
+                name: "test:crop",
+                display_name: "Test Crop",
+                max_stack: 64,
+                placeable_block: Some(crop_block),
+                durability: None,
+                tool_type: None,
+                tool_tier: None,
+                icon_tile: 46,
+            };
+            assert_eq!(
+                classify_item_model(&synth),
+                ItemModelKind::ExtrudedSprite(46),
+                "Farmland crop {:?} must remain ExtrudedSprite",
+                crop_block
+            );
+            assert_eq!(classify_display_preset(&synth), DisplayPreset::Generated);
+        }
+
+        // Shaped blocks classify cleanly with volumetric geometry
         for id in [
             ItemId::TORCH,
             ItemId::OAK_STAIRS,
@@ -1255,5 +1847,689 @@ mod tests {
             );
             assert!(!m.is_empty());
         }
+    }
+
+    #[test]
+    fn test_shaped_stairs_volumetric_geometry() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let expected = [
+            (ItemId::OAK_STAIRS, BlockId::OAK_STAIRS, 10u16),
+            (ItemId::COBBLESTONE_STAIRS, BlockId::COBBLESTONE_STAIRS, 5u16),
+            (ItemId::BRICK_STAIRS, BlockId::BRICK_STAIRS, 288u16),
+        ];
+
+        for (item_id, block_id, expected_tile) in expected {
+            let model = cache.get(item_id).unwrap();
+            assert_eq!(model.kind, ItemModelKind::ShapedBlock(block_id));
+            assert_eq!(model.display_preset, DisplayPreset::Block);
+            assert!(model.cutout_vertices.is_empty());
+            assert!(model.translucent_vertices.is_empty());
+
+            verify_stream_geometry(
+                &model.opaque_vertices,
+                &model.opaque_indices,
+                &format!("{:?}", item_id),
+                None,
+                Some(expected_tile),
+            );
+
+            // Must fit within [-0.5, +0.5]^3 and span full unit bounds across all 3 axes
+            let mut min = Vec3::splat(f32::MAX);
+            let mut max = Vec3::splat(f32::MIN);
+            for v in &model.opaque_vertices {
+                let p = Vec3::from(v.position);
+                min = min.min(p);
+                max = max.max(p);
+                // Upper front octant (y > 0.01 && z > 0.01) must be carved out for stepped L-profile
+                assert!(
+                    !(p.y > 0.01 && p.z > 0.01),
+                    "{:?} must not have cube corner in upper-front octant, found {:?}",
+                    item_id,
+                    p
+                );
+            }
+            assert!((min - Vec3::splat(-0.5)).length() < 1e-5, "{:?} min={:?}", item_id, min);
+            assert!((max - Vec3::splat(0.5)).length() < 1e-5, "{:?} max={:?}", item_id, max);
+
+            // Two-box stepped stairs emit 12 faces = 48 vertices (not a 24-vertex plain cube)
+            assert!(
+                model.opaque_vertices.len() > 24,
+                "{:?} must have stepped multi-box geometry (>24 verts), got {}",
+                item_id,
+                model.opaque_vertices.len()
+            );
+            // Must have tread vertices at mid-height y = 0.0 on the front half z > 0.1
+            assert!(
+                model
+                    .opaque_vertices
+                    .iter()
+                    .any(|v| v.position[1].abs() < 1e-5 && v.position[2] > 0.1 && v.normal[1] > 0.9),
+                "{:?} missing lower tread at y=0.0",
+                item_id
+            );
+            // Must have upper tread vertices at y = +0.5 on the back half z <= 0.0
+            assert!(
+                model
+                    .opaque_vertices
+                    .iter()
+                    .any(|v| (v.position[1] - 0.5).abs() < 1e-5 && v.position[2] <= 0.001 && v.normal[1] > 0.9),
+                "{:?} missing upper tread at y=0.5",
+                item_id
+            );
+        }
+    }
+
+    #[test]
+    fn test_shaped_oak_fence_volumetric_geometry() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let model = cache.get(ItemId::OAK_FENCE).unwrap();
+        assert_eq!(model.kind, ItemModelKind::ShapedBlock(BlockId::OAK_FENCE));
+        assert_eq!(model.display_preset, DisplayPreset::Block);
+        assert!(model.cutout_vertices.is_empty());
+        assert!(model.translucent_vertices.is_empty());
+
+        verify_stream_geometry(
+            &model.opaque_vertices,
+            &model.opaque_indices,
+            "OAK_FENCE",
+            None,
+            Some(10),
+        );
+
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        for v in &model.opaque_vertices {
+            let p = Vec3::from(v.position);
+            min = min.min(p);
+            max = max.max(p);
+            assert!(
+                p.x >= -0.5001 && p.x <= 0.5001
+                    && p.y >= -0.5001 && p.y <= 0.5001
+                    && p.z >= -0.5001 && p.z <= 0.5001,
+                "OAK_FENCE vertex outside [-0.5, +0.5]^3: {:?}",
+                p
+            );
+        }
+
+        // Spans full X (rails) and full Y (posts), but remains slim in Z (post width 0.25)
+        assert!((max.x - min.x - 1.0).abs() < 1e-5, "Fence rails must span X, got {:?}", (min.x, max.x));
+        assert!((max.y - min.y - 1.0).abs() < 1e-5, "Fence posts must span Y, got {:?}", (min.y, max.y));
+        assert!(max.z - min.z <= 0.26, "Fence must stay slender in Z, got {}", max.z - min.z);
+
+        // Must have two separate vertical posts (left x < -0.1, right x > 0.1) reaching y = +0.5,
+        // with open space at the top center (x ~ 0, y = 0.5)
+        assert!(
+            model.opaque_vertices.iter().any(|v| v.position[0] < -0.1 && (v.position[1] - 0.5).abs() < 1e-5),
+            "Missing left fence post"
+        );
+        assert!(
+            model.opaque_vertices.iter().any(|v| v.position[0] > 0.1 && (v.position[1] - 0.5).abs() < 1e-5),
+            "Missing right fence post"
+        );
+        assert!(
+            !model.opaque_vertices.iter().any(|v| v.position[0].abs() < 0.05 && (v.position[1] - 0.5).abs() < 1e-5),
+            "Fence posts must leave open gap between posts at top center"
+        );
+
+        // Must have upper and lower horizontal rails reaching x = ±0.5
+        assert!(
+            model.opaque_vertices.iter().any(|v| (v.position[0] - 0.5).abs() < 1e-5 && v.position[1] > 0.2),
+            "Missing upper horizontal fence rail"
+        );
+        assert!(
+            model.opaque_vertices.iter().any(|v| (v.position[0] - 0.5).abs() < 1e-5 && v.position[1] < 0.1),
+            "Missing lower horizontal fence rail"
+        );
+        assert!(model.opaque_vertices.len() >= 96);
+    }
+
+    #[test]
+    fn test_shaped_torch_volumetric_geometry() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let model = cache.get(ItemId::TORCH).unwrap();
+        assert_eq!(model.kind, ItemModelKind::ShapedBlock(BlockId::TORCH));
+        assert_eq!(model.display_preset, DisplayPreset::Torch);
+        assert!(model.is_emissive);
+        assert!(model.cutout_vertices.is_empty());
+        assert!(model.translucent_vertices.is_empty());
+
+        verify_stream_geometry(
+            &model.opaque_vertices,
+            &model.opaque_indices,
+            "TORCH",
+            Some(&atlas),
+            Some(13),
+        );
+
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        for v in &model.opaque_vertices {
+            let p = Vec3::from(v.position);
+            min = min.min(p);
+            max = max.max(p);
+            assert_eq!(v.light, [1.0, 1.0], "Torch vertices must be emissive");
+            assert!(
+                p.x >= -0.5001 && p.x <= 0.5001
+                    && p.y >= -0.5001 && p.y <= 0.5001
+                    && p.z >= -0.5001 && p.z <= 0.5001,
+                "TORCH vertex outside [-0.5, +0.5]^3: {:?}",
+                p
+            );
+        }
+
+        let x_span = max.x - min.x;
+        let y_span = max.y - min.y;
+        let z_span = max.z - min.z;
+
+        // True 3D square-section torch (not a flat 1/16 extruded sprite)
+        assert!(
+            (x_span - z_span).abs() < 1e-5,
+            "Torch must have symmetric square cross-section (x_span={}, z_span={})",
+            x_span,
+            z_span
+        );
+        assert!(
+            x_span >= 0.12 && x_span <= 0.25,
+            "Torch must be slender (x_span={})",
+            x_span
+        );
+        assert!(y_span >= 0.90, "Torch must be tall (y_span={})", y_span);
+
+        // Shaft in bottom half is strictly slimmer than flame head in upper half
+        let shaft_x_max = model
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.position[1] < 0.0)
+            .map(|v| v.position[0].abs())
+            .fold(0.0_f32, f32::max);
+        let flame_x_max = model
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.position[1] > 0.15)
+            .map(|v| v.position[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            shaft_x_max > 0.05 && flame_x_max > shaft_x_max + 0.01,
+            "Torch flame head ({}) must flare wider than slender shaft ({})",
+            flame_x_max,
+            shaft_x_max
+        );
+    }
+
+    #[test]
+    fn test_shaped_bed_volumetric_geometry() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let model = cache.get(ItemId::BED).unwrap();
+        assert_eq!(model.kind, ItemModelKind::ShapedBlock(BlockId::BED));
+        assert_eq!(model.display_preset, DisplayPreset::Block);
+        assert!(model.cutout_vertices.is_empty());
+        assert!(model.translucent_vertices.is_empty());
+
+        verify_stream_geometry(
+            &model.opaque_vertices,
+            &model.opaque_indices,
+            "BED",
+            None,
+            None,
+        );
+
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        for v in &model.opaque_vertices {
+            let p = Vec3::from(v.position);
+            min = min.min(p);
+            max = max.max(p);
+            assert!(
+                p.x >= -0.5001 && p.x <= 0.5001
+                    && p.y >= -0.5001 && p.y <= 0.5001
+                    && p.z >= -0.5001 && p.z <= 0.5001,
+                "BED vertex outside [-0.5, +0.5]^3: {:?}",
+                p
+            );
+        }
+
+        let x_span = max.x - min.x;
+        let y_span = max.y - min.y;
+        let z_span = max.z - min.z;
+
+        // Elongated 2:1-ish bed footprint and low profile
+        assert!(z_span >= x_span * 1.6, "Bed length ({}) must exceed width ({})", z_span, x_span);
+        assert!(y_span <= 0.45, "Bed height ({}) must be low-profile", y_span);
+
+        // Must have 4 corner oak legs underneath (at y == min.y, no vertices in center area)
+        let leg_bottom_verts: Vec<_> = model
+            .opaque_vertices
+            .iter()
+            .filter(|v| (v.position[1] - min.y).abs() < 1e-5)
+            .collect();
+        assert!(!leg_bottom_verts.is_empty());
+        for lv in &leg_bottom_verts {
+            assert!(
+                lv.position[0].abs() >= 0.14 && lv.position[2].abs() >= 0.35,
+                "Lowest bed vertices must belong to outer corner legs, found {:?}",
+                lv.position
+            );
+        }
+
+        // Top (+Y) faces must sample pillow head tile (342) on -Z half and blanket foot tile (343) on +Z half
+        let uv_head = TextureAtlas::get_uv_bounds(342);
+        let uv_foot = TextureAtlas::get_uv_bounds(343);
+        let head_top_ok = model.opaque_vertices.iter().any(|v| {
+            v.normal[1] > 0.9
+                && v.position[2] < -0.1
+                && v.uv[0] >= uv_head[0] && v.uv[0] <= uv_head[2]
+                && v.uv[1] >= uv_head[1] && v.uv[1] <= uv_head[3]
+        });
+        let foot_top_ok = model.opaque_vertices.iter().any(|v| {
+            v.normal[1] > 0.9
+                && v.position[2] > 0.1
+                && v.uv[0] >= uv_foot[0] && v.uv[0] <= uv_foot[2]
+                && v.uv[1] >= uv_foot[1] && v.uv[1] <= uv_foot[3]
+        });
+        assert!(head_top_ok, "Bed top -Z half must use head pillow tile 342");
+        assert!(foot_top_ok, "Bed top +Z half must use foot blanket tile 343");
+    }
+
+    #[test]
+    fn test_shaped_solar_panels_volumetric_geometry() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let expected = [
+            (ItemId::SOLAR_PANEL, BlockId::SOLAR_PANEL, 413u16, 414u16),
+            (
+                ItemId::ADVANCED_SOLAR_PANEL,
+                BlockId::ADVANCED_SOLAR_PANEL,
+                428u16,
+                429u16,
+            ),
+        ];
+
+        for (item_id, block_id, expected_top_tile, expected_side_tile) in expected {
+            let model = cache.get(item_id).unwrap();
+            assert_eq!(model.kind, ItemModelKind::ShapedBlock(block_id));
+            assert_eq!(model.display_preset, DisplayPreset::Block);
+            assert!(model.cutout_vertices.is_empty());
+            assert!(model.translucent_vertices.is_empty());
+
+            verify_stream_geometry(
+                &model.opaque_vertices,
+                &model.opaque_indices,
+                &format!("{:?}", item_id),
+                None,
+                None,
+            );
+
+            let mut min = Vec3::splat(f32::MAX);
+            let mut max = Vec3::splat(f32::MIN);
+            for v in &model.opaque_vertices {
+                let p = Vec3::from(v.position);
+                min = min.min(p);
+                max = max.max(p);
+                assert!(
+                    p.x >= -0.5001 && p.x <= 0.5001
+                        && p.y >= -0.5001 && p.y <= 0.5001
+                        && p.z >= -0.5001 && p.z <= 0.5001,
+                    "{:?} vertex outside [-0.5, +0.5]^3: {:?}",
+                    item_id,
+                    p
+                );
+            }
+
+            let x_span = max.x - min.x;
+            let y_span = max.y - min.y;
+            let z_span = max.z - min.z;
+            assert!((0.90..=1.0).contains(&x_span), "{:?} x_span={}", item_id, x_span);
+            assert!((0.90..=1.0).contains(&z_span), "{:?} z_span={}", item_id, z_span);
+            assert!(
+                (0.30..=0.45).contains(&y_span),
+                "{:?} must be low-profile collector + pedestal, got y_span={}",
+                item_id,
+                y_span
+            );
+
+            // Two stacked boxes -> 48 vertices (not a 24-vertex plain cube)
+            assert!(
+                model.opaque_vertices.len() >= 48,
+                "{:?} expected pedestal + collector slab (>=48 verts), got {}",
+                item_id,
+                model.opaque_vertices.len()
+            );
+
+            // Pedestal vertices at min.y must be strictly narrower than overhanging slab at max.y
+            let pedestal_max_r = model
+                .opaque_vertices
+                .iter()
+                .filter(|v| (v.position[1] - min.y).abs() < 1e-5)
+                .map(|v| v.position[0].abs().max(v.position[2].abs()))
+                .fold(0.0_f32, f32::max);
+            let slab_max_r = model
+                .opaque_vertices
+                .iter()
+                .filter(|v| (v.position[1] - max.y).abs() < 1e-5)
+                .map(|v| v.position[0].abs().max(v.position[2].abs()))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                pedestal_max_r <= 0.25 && slab_max_r >= 0.45,
+                "{:?} pedestal ({}) must be narrower than overhanging panel ({})",
+                item_id,
+                pedestal_max_r,
+                slab_max_r
+            );
+
+            // Top (+Y) collector face at max.y uses expected photovoltaic cell tile
+            let uv_top = TextureAtlas::get_uv_bounds(expected_top_tile);
+            let uv_side = TextureAtlas::get_uv_bounds(expected_side_tile);
+            let uv_base = TextureAtlas::get_uv_bounds(425);
+            let top_ok = model.opaque_vertices.iter().any(|v| {
+                v.normal[1] > 0.9
+                    && (v.position[1] - max.y).abs() < 1e-5
+                    && v.uv[0] >= uv_top[0] && v.uv[0] <= uv_top[2]
+                    && v.uv[1] >= uv_top[1] && v.uv[1] <= uv_top[3]
+            });
+            let side_ok = model.opaque_vertices.iter().any(|v| {
+                v.normal[2] > 0.9
+                    && v.uv[0] >= uv_side[0] && v.uv[0] <= uv_side[2]
+                    && v.uv[1] >= uv_side[1] && v.uv[1] <= uv_side[3]
+            });
+            let base_ok = model.opaque_vertices.iter().any(|v| {
+                v.normal[1] < -0.9
+                    && v.uv[0] >= uv_base[0] && v.uv[0] <= uv_base[2]
+                    && v.uv[1] >= uv_base[1] && v.uv[1] <= uv_base[3]
+            });
+            assert!(top_ok, "{:?} top face must sample tile {}", item_id, expected_top_tile);
+            assert!(side_ok, "{:?} side face must sample tile {}", item_id, expected_side_tile);
+            assert!(base_ok, "{:?} bottom face must sample machine base plate tile 425", item_id);
+        }
+    }
+
+    #[test]
+    fn test_shaped_wind_turbine_volumetric_geometry() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let model = cache.get(ItemId::WIND_TURBINE).unwrap();
+        assert_eq!(model.kind, ItemModelKind::ShapedBlock(BlockId::WIND_TURBINE));
+        assert_eq!(model.display_preset, DisplayPreset::Block);
+        assert!(model.cutout_vertices.is_empty());
+        assert!(model.translucent_vertices.is_empty());
+
+        verify_stream_geometry(
+            &model.opaque_vertices,
+            &model.opaque_indices,
+            "WIND_TURBINE",
+            None,
+            None,
+        );
+
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        for v in &model.opaque_vertices {
+            let p = Vec3::from(v.position);
+            min = min.min(p);
+            max = max.max(p);
+            assert!(
+                p.x >= -0.5001 && p.x <= 0.5001
+                    && p.y >= -0.5001 && p.y <= 0.5001
+                    && p.z >= -0.5001 && p.z <= 0.5001,
+                "WIND_TURBINE vertex outside [-0.5, +0.5]^3: {:?}",
+                p
+            );
+        }
+
+        let y_span = max.y - min.y;
+        assert!(y_span >= 0.85, "Wind turbine must be tall, got y_span={}", y_span);
+
+        // Slender central mast in mid-tower (-0.25 < y < 0.0) stays strictly narrow compared to plinth & rotor
+        let mast_max_r = model
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.position[1] > -0.25 && v.position[1] < 0.0)
+            .map(|v| v.position[0].abs().max(v.position[2].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            mast_max_r > 0.02 && mast_max_r <= 0.11,
+            "Wind turbine mid-mast must be slender (got radius {})",
+            mast_max_r
+        );
+
+        // Wider plinth at bottom (y < -0.35)
+        let plinth_max_r = model
+            .opaque_vertices
+            .iter()
+            .filter(|v| (v.position[1] - min.y).abs() < 1e-5)
+            .map(|v| v.position[0].abs().max(v.position[2].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            plinth_max_r >= 0.16 && plinth_max_r > mast_max_r + 0.05,
+            "Wind turbine base plinth ({}) must be wider than mast ({})",
+            plinth_max_r,
+            mast_max_r
+        );
+
+        // Upper 3-blade rotor sweeps laterally past the mast (|x| >= 0.22) and vertically above nacelle (y >= 0.42)
+        let rotor_max_x = model
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.position[1] > 0.0)
+            .map(|v| v.position[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            rotor_max_x >= 0.22 && max.y >= 0.42,
+            "Wind turbine rotor blades must flare past mast (rotor_max_x={}, max_y={})",
+            rotor_max_x,
+            max.y
+        );
+
+        // Directional UVs: hub/front (+Z at z > 0.10) uses 415, blades/mast use 416, plinth sides use 414, copper port uses 410
+        let uv_hub = TextureAtlas::get_uv_bounds(415);
+        let uv_blade = TextureAtlas::get_uv_bounds(416);
+        let uv_plinth = TextureAtlas::get_uv_bounds(414);
+        let uv_copper = TextureAtlas::get_uv_bounds(410);
+        let in_uv = |v: &VoxelVertex, b: [f32; 4]| {
+            v.uv[0] >= b[0] && v.uv[0] <= b[2] && v.uv[1] >= b[1] && v.uv[1] <= b[3]
+        };
+
+        assert!(
+            model
+                .opaque_vertices
+                .iter()
+                .any(|v| v.normal[2] > 0.9 && v.position[2] > 0.10 && in_uv(v, uv_hub)),
+            "Wind turbine front hub (+Z) must sample tile 415"
+        );
+        assert!(
+            model
+                .opaque_vertices
+                .iter()
+                .any(|v| v.position[0].abs() > 0.15 && v.position[1] > 0.0 && in_uv(v, uv_blade)),
+            "Wind turbine rotor blades must sample tile 416"
+        );
+        assert!(
+            model
+                .opaque_vertices
+                .iter()
+                .any(|v| v.position[1] < -0.35 && v.normal[2].abs() > 0.9 && in_uv(v, uv_plinth)),
+            "Wind turbine base plinth sides must sample tile 414"
+        );
+        assert!(
+            model
+                .opaque_vertices
+                .iter()
+                .any(|v| v.position[1] < -0.30 && in_uv(v, uv_copper)),
+            "Wind turbine lower power port/collar must sample copper tile 410"
+        );
+    }
+
+    #[test]
+    fn test_shaped_power_cables_volumetric_geometry() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let expected = [
+            (ItemId::COPPER_CABLE, BlockId::COPPER_CABLE, 410u16),
+            (ItemId::GOLD_CABLE, BlockId::GOLD_CABLE, 434u16),
+            (ItemId::DIAMOND_CABLE, BlockId::DIAMOND_CABLE, 435u16),
+        ];
+
+        for (item_id, block_id, expected_tile) in expected {
+            let model = cache.get(item_id).unwrap();
+            assert_eq!(model.kind, ItemModelKind::ShapedBlock(block_id));
+            assert_eq!(model.display_preset, DisplayPreset::Block);
+            assert!(model.cutout_vertices.is_empty());
+            assert!(model.translucent_vertices.is_empty());
+
+            verify_stream_geometry(
+                &model.opaque_vertices,
+                &model.opaque_indices,
+                &format!("{:?}", item_id),
+                None,
+                Some(expected_tile),
+            );
+
+            let mut min = Vec3::splat(f32::MAX);
+            let mut max = Vec3::splat(f32::MIN);
+            for v in &model.opaque_vertices {
+                let p = Vec3::from(v.position);
+                min = min.min(p);
+                max = max.max(p);
+                assert!(
+                    p.x >= -0.5001 && p.x <= 0.5001
+                        && p.y >= -0.5001 && p.y <= 0.5001
+                        && p.z >= -0.5001 && p.z <= 0.5001,
+                    "{:?} vertex outside [-0.5, +0.5]^3: {:?}",
+                    item_id,
+                    p
+                );
+            }
+
+            let x_span = max.x - min.x;
+            let y_span = max.y - min.y;
+            let z_span = max.z - min.z;
+            assert!((x_span - 1.0).abs() < 1e-5, "{:?} must span X, got {}", item_id, x_span);
+            assert!(
+                (0.25..=0.30).contains(&y_span) && (y_span - z_span).abs() < 1e-5,
+                "{:?} must have compact square cross-section at hub, got ({}, {})",
+                item_id,
+                y_span,
+                z_span
+            );
+
+            // Outer conduit arms (|x| > 0.35) must be strictly slimmer than central junction hub (|x| < 0.20)
+            let arm_max_r = model
+                .opaque_vertices
+                .iter()
+                .filter(|v| v.position[0].abs() > 0.35)
+                .map(|v| v.position[1].abs().max(v.position[2].abs()))
+                .fold(0.0_f32, f32::max);
+            let hub_max_r = model
+                .opaque_vertices
+                .iter()
+                .filter(|v| v.position[0].abs() < 0.20)
+                .map(|v| v.position[1].abs().max(v.position[2].abs()))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                arm_max_r > 0.05 && arm_max_r <= 0.11 && hub_max_r >= 0.13 && hub_max_r > arm_max_r + 0.02,
+                "{:?} hub radius ({}) must flare wider than conduit arm radius ({})",
+                item_id,
+                hub_max_r,
+                arm_max_r
+            );
+            assert!(
+                model.opaque_vertices.len() >= 72,
+                "{:?} expected hub + two conduit arms (>=72 verts), got {}",
+                item_id,
+                model.opaque_vertices.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_shaped_storage_cable_volumetric_geometry() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+
+        let model = cache.get(ItemId::STORAGE_CABLE).unwrap();
+        assert_eq!(model.kind, ItemModelKind::ShapedBlock(BlockId::STORAGE_CABLE));
+        assert_eq!(model.display_preset, DisplayPreset::Block);
+        assert!(model.cutout_vertices.is_empty());
+        assert!(model.translucent_vertices.is_empty());
+
+        verify_stream_geometry(
+            &model.opaque_vertices,
+            &model.opaque_indices,
+            "STORAGE_CABLE",
+            None,
+            Some(444),
+        );
+
+        let mut min = Vec3::splat(f32::MAX);
+        let mut max = Vec3::splat(f32::MIN);
+        for v in &model.opaque_vertices {
+            let p = Vec3::from(v.position);
+            min = min.min(p);
+            max = max.max(p);
+            assert!(
+                p.x >= -0.5001 && p.x <= 0.5001
+                    && p.y >= -0.5001 && p.y <= 0.5001
+                    && p.z >= -0.5001 && p.z <= 0.5001,
+                "STORAGE_CABLE vertex outside [-0.5, +0.5]^3: {:?}",
+                p
+            );
+        }
+
+        let x_span = max.x - min.x;
+        let y_span = max.y - min.y;
+        let z_span = max.z - min.z;
+        assert!((x_span - 1.0).abs() < 1e-5, "STORAGE_CABLE must span X, got {}", x_span);
+        assert!(
+            (0.24..=0.27).contains(&y_span) && (y_span - z_span).abs() < 1e-5,
+            "STORAGE_CABLE must have slimmer square cross-section (0.26) at hub, got ({}, {})",
+            y_span,
+            z_span
+        );
+
+        let arm_max_r = model
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.position[0].abs() > 0.35)
+            .map(|v| v.position[1].abs().max(v.position[2].abs()))
+            .fold(0.0_f32, f32::max);
+        let hub_max_r = model
+            .opaque_vertices
+            .iter()
+            .filter(|v| v.position[0].abs() < 0.20)
+            .map(|v| v.position[1].abs().max(v.position[2].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            arm_max_r > 0.05 && arm_max_r <= 0.095 && hub_max_r >= 0.125 && hub_max_r > arm_max_r + 0.02,
+            "STORAGE_CABLE hub radius ({}) must flare wider than conduit arm radius ({})",
+            hub_max_r,
+            arm_max_r
+        );
+        assert!(model.opaque_vertices.len() >= 72);
     }
 }
