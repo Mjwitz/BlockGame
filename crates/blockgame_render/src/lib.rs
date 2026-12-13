@@ -22,6 +22,7 @@ pub use item_model::{
 };
 pub use character_mesh::{
     build_character_rig_mesh, build_character_rig_mesh_lit, build_player_held_items_mesh,
+    build_player_held_items_mesh_from_cache, build_player_held_items_mesh_from_cache_lit,
     build_single_character_preview_mesh, compute_right_hand_transform, preview_camera_uniform,
     CharacterMesh, CharacterVertex,
 };
