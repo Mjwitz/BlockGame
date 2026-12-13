@@ -50,7 +50,8 @@ pub use wireframe::{
 };
 pub use viewmodel::{
     build_first_person_arm_mesh, build_first_person_item_mesh, build_viewmodel_camera_uniform,
-    should_render_viewmodel, VIEWMODEL_FOVY_DEG, VIEWMODEL_ZFAR, VIEWMODEL_ZNEAR,
+    should_render_viewmodel, ViewmodelAnimInput, ViewmodelAnimState, VIEWMODEL_FOVY_DEG,
+    VIEWMODEL_ZFAR, VIEWMODEL_ZNEAR,
 };
 
 pub fn version() -> &'static str {
