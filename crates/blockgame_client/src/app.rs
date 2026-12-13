@@ -352,6 +352,7 @@ pub struct AppState {
     pub viewmodel_item_opaque_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub viewmodel_item_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub viewmodel_item_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub viewmodel_anim: blockgame_render::ViewmodelAnimState,
     pub character_pipeline: blockgame_render::CharacterPipeline,
     // Multiplayer & 3D Player Model State
     pub mp_client: Option<blockgame_core::net::MultiplayerClient>,
@@ -1109,6 +1110,10 @@ impl AppState {
         self.was_in_water = false;
         self.underwater_sound_timer = 0.0;
         self.punch_timer = 0.0;
+        self.viewmodel_anim.reset(
+            self.active_hotbar_slot,
+            self.inventory.get(self.active_hotbar_slot).item_id,
+        );
         self.inventory_open = false;
         self.active_chest_pos = None;
         self.active_furnace_pos = None;
@@ -1347,6 +1352,10 @@ impl AppState {
         self.was_in_water = false;
         self.underwater_sound_timer = 0.0;
         self.punch_timer = 0.0;
+        self.viewmodel_anim.reset(
+            self.active_hotbar_slot,
+            self.inventory.get(self.active_hotbar_slot).item_id,
+        );
         self.inventory_open = false;
         self.active_chest_pos = None;
         self.active_furnace_pos = None;
@@ -1429,6 +1438,10 @@ impl AppState {
         self.was_in_water = false;
         self.underwater_sound_timer = 0.0;
         self.punch_timer = 0.0;
+        self.viewmodel_anim.reset(
+            self.active_hotbar_slot,
+            self.inventory.get(self.active_hotbar_slot).item_id,
+        );
         self.inventory_open = false;
         self.active_chest_pos = None;
         self.active_furnace_pos = None;
@@ -1503,6 +1516,10 @@ impl AppState {
         self.player.position = Vec3::new(spawn_x as f32 + 0.5, spawn_y, spawn_z as f32 + 0.5);
         self.camera.position = self.player.eye_position();
         self.camera.pitch = 0.0;
+        self.viewmodel_anim.reset(
+            self.active_hotbar_slot,
+            self.inventory.get(self.active_hotbar_slot).item_id,
+        );
         self.mouse_captured = true;
         let _ = self
             .window
@@ -1750,6 +1767,7 @@ impl ApplicationHandler for BlockGameApp {
         audio.set_creature_volume(settings.creature_volume);
         let music_scheduler = crate::audio::MusicScheduler::new(audio.music_track_count());
         let voice_capture = crate::voice::VoiceCaptureManager::new();
+        let initial_held_item = inventory.get(0).item_id;
 
         self.state = Some(AppState {
             window,
@@ -1888,6 +1906,7 @@ impl ApplicationHandler for BlockGameApp {
             viewmodel_item_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Viewmodel Item Translucent Mesh",
             ),
+            viewmodel_anim: blockgame_render::ViewmodelAnimState::new(0, initial_held_item),
             character_pipeline,
             mp_client: None,
             mp_hosted_server: None,
@@ -8742,6 +8761,30 @@ impl BlockGameApp {
                         state.break_hit_timer = 0.0;
                     }
 
+                    // 5c. Step first-person viewmodel animation state
+                    let vm_horiz_speed_sq = state.player.velocity.x * state.player.velocity.x
+                        + state.player.velocity.z * state.player.velocity.z;
+                    let vm_is_moving_on_ground = (state.moving_forward
+                        || state.moving_backward
+                        || state.moving_left
+                        || state.moving_right)
+                        && state.player.on_ground
+                        && !state.player.flying
+                        && !state.player_stats.is_dead
+                        && vm_horiz_speed_sq > 0.01;
+                    let vm_anim_input = build_client_viewmodel_anim_input(
+                        dt,
+                        state.active_hotbar_slot,
+                        state.inventory.get(state.active_hotbar_slot).item_id,
+                        state.walk_distance,
+                        vm_is_moving_on_ground,
+                        state.settings.view_bobbing,
+                        state.punch_timer,
+                        state.eating.as_ref(),
+                        &state.fishing_state,
+                    );
+                    state.viewmodel_anim.update(&vm_anim_input);
+
                     // 6. Update chunk streaming around player
                     state
                         .world_manager
@@ -10126,11 +10169,11 @@ impl BlockGameApp {
                             Vec3::ZERO
                         };
                     let eye_light = state.world_manager.sample_light_at(eye_pos);
-                    let held_slot = state.inventory.get(state.active_hotbar_slot);
-                    let anim_xform = glam::Mat4::IDENTITY;
+                    let displayed_item = state.viewmodel_anim.displayed_item();
+                    let anim_xform = state.viewmodel_anim.transform();
 
-                    if held_slot.is_empty()
-                        || state.item_model_cache.get(held_slot.item_id).is_none()
+                    if displayed_item == ItemId::EMPTY
+                        || state.item_model_cache.get(displayed_item).is_none()
                     {
                         let arm_mesh = blockgame_render::build_first_person_arm_mesh(
                             &state.character_profile.active_appearance,
@@ -10148,7 +10191,7 @@ impl BlockGameApp {
                         state.viewmodel_item_translucent_dynamic_mesh.clear();
                     } else {
                         let item_mesh = blockgame_render::build_first_person_item_mesh(
-                            held_slot.item_id,
+                            displayed_item,
                             &state.item_model_cache,
                             eye_light,
                             anim_xform,
@@ -13380,6 +13423,44 @@ fn should_render_client_viewmodel(
     blockgame_render::should_render_viewmodel(in_gameplay_hud, third_person, is_dead)
 }
 
+fn build_client_viewmodel_anim_input(
+    dt: f32,
+    active_slot: usize,
+    held_item: ItemId,
+    walk_distance: f32,
+    is_moving_on_ground: bool,
+    view_bobbing: bool,
+    punch_timer: f32,
+    eating: Option<&EatingState>,
+    fishing_state: &FishingSession,
+) -> blockgame_render::ViewmodelAnimInput {
+    let swing_progress = if punch_timer > 0.0 {
+        (1.0 - (punch_timer / 0.25)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (eating_progress, eating_time) = match eating {
+        Some(eat) if eat.duration > 0.0 => (
+            Some((eat.timer / eat.duration).clamp(0.0, 1.0)),
+            eat.timer,
+        ),
+        _ => (None, 0.0),
+    };
+    let is_fishing_cast = !matches!(fishing_state, FishingSession::Idle);
+    blockgame_render::ViewmodelAnimInput {
+        dt,
+        active_slot,
+        held_item,
+        walk_distance,
+        is_moving_on_ground,
+        view_bobbing,
+        swing_progress,
+        eating_progress,
+        eating_time,
+        is_fishing_cast,
+    }
+}
+
 #[cfg(test)]
 mod drop_item_tests {
     use super::*;
@@ -13506,5 +13587,61 @@ mod drop_item_tests {
                 menu
             );
         }
+    }
+
+    #[test]
+    fn test_client_viewmodel_anim_input_mapping() {
+        let idle_input = build_client_viewmodel_anim_input(
+            0.016,
+            2,
+            ItemId::BOW,
+            4.5,
+            true,
+            false,
+            0.0,
+            None,
+            &FishingSession::Idle,
+        );
+        assert_eq!(idle_input.active_slot, 2);
+        assert_eq!(idle_input.held_item, ItemId::BOW);
+        assert!(!idle_input.view_bobbing);
+        assert!(idle_input.is_moving_on_ground);
+        assert_eq!(idle_input.swing_progress, 0.0);
+        assert_eq!(idle_input.eating_progress, None);
+        assert!(!idle_input.is_fishing_cast);
+
+        let eat = EatingState {
+            slot: 1,
+            timer: 0.6,
+            duration: 1.2,
+            crunch_accum: 0.1,
+        };
+        let cast = FishingSession::Waiting {
+            bobber_pos: Vec3::ZERO,
+            bobber_vel: Vec3::ZERO,
+            landed: true,
+            wait_timer: 2.0,
+            is_ocean: false,
+            rod_slot: 0,
+            tackle: blockgame_core::FishingTackleStats::from_inventory(
+                blockgame_core::FishingRodKind::Wooden,
+                &Inventory::new(36),
+            ),
+        };
+        let active_input = build_client_viewmodel_anim_input(
+            0.016,
+            1,
+            ItemId::APPLE,
+            1.0,
+            false,
+            true,
+            0.125,
+            Some(&eat),
+            &cast,
+        );
+        assert!((active_input.swing_progress - 0.5).abs() < 1e-5);
+        assert!((active_input.eating_progress.unwrap() - 0.5).abs() < 1e-5);
+        assert!((active_input.eating_time - 0.6).abs() < 1e-5);
+        assert!(active_input.is_fishing_cast);
     }
 }

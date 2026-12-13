@@ -1,5 +1,6 @@
 use blockgame_core::{
     character::{CharacterAppearance, ShirtStyle},
+    fishing::FishingRodKind,
     item::ItemId,
 };
 use glam::{Mat4, Vec3};
@@ -14,6 +15,236 @@ use crate::{
 pub const VIEWMODEL_FOVY_DEG: f32 = 70.0;
 pub const VIEWMODEL_ZNEAR: f32 = 0.05;
 pub const VIEWMODEL_ZFAR: f32 = 10.0;
+
+/// Per-frame gameplay inputs driving [`ViewmodelAnimState`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewmodelAnimInput {
+    pub dt: f32,
+    pub active_slot: usize,
+    pub held_item: ItemId,
+    pub walk_distance: f32,
+    pub is_moving_on_ground: bool,
+    pub view_bobbing: bool,
+    pub swing_progress: f32,
+    pub eating_progress: Option<f32>,
+    pub eating_time: f32,
+    pub is_fishing_cast: bool,
+}
+
+impl Default for ViewmodelAnimInput {
+    fn default() -> Self {
+        Self {
+            dt: 0.0,
+            active_slot: 0,
+            held_item: ItemId::EMPTY,
+            walk_distance: 0.0,
+            is_moving_on_ground: false,
+            view_bobbing: true,
+            swing_progress: 0.0,
+            eating_progress: None,
+            eating_time: 0.0,
+            is_fishing_cast: false,
+        }
+    }
+}
+
+const VIEWMODEL_PIVOT: Vec3 = Vec3::new(0.42, -0.34, -0.60);
+const BOB_BLEND_RATE: f32 = 8.0;
+const EQUIP_DIP_SPEED: f32 = 7.0;
+const EQUIP_RAISE_SPEED: f32 = 6.5;
+const EAT_BLEND_IN_RATE: f32 = 10.0;
+const EAT_BLEND_OUT_RATE: f32 = 8.0;
+const FISHING_TILT_RATE: f32 = 8.0;
+
+#[inline]
+fn sanitize_nonneg(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn compose_viewmodel_xform(offset: Vec3, yaw: f32, pitch: f32, roll: f32) -> Mat4 {
+    if offset == Vec3::ZERO && yaw == 0.0 && pitch == 0.0 && roll == 0.0 {
+        return Mat4::IDENTITY;
+    }
+    let rot = Mat4::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll);
+    Mat4::from_translation(offset + VIEWMODEL_PIVOT) * rot * Mat4::from_translation(-VIEWMODEL_PIVOT)
+}
+
+/// Pure, deterministic animation controller for the 3D First-Person Viewmodel.
+///
+/// Combines walk bobbing (gated by `view_bobbing`), 3D swing arc, hotbar equip
+/// dip-and-raise swaps, eating/drinking motion with swing suppression, and fishing rod cast tilt.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewmodelAnimState {
+    displayed_slot: usize,
+    displayed_item: ItemId,
+    bob_amplitude: f32,
+    equip_progress: f32,
+    eat_blend: f32,
+    last_eat_time: f32,
+    fishing_tilt: f32,
+    last_transform: Mat4,
+}
+
+impl Default for ViewmodelAnimState {
+    fn default() -> Self {
+        Self::new(0, ItemId::EMPTY)
+    }
+}
+
+impl ViewmodelAnimState {
+    /// Creates an animation controller resting at `(active_slot, held_item)`.
+    pub fn new(active_slot: usize, held_item: ItemId) -> Self {
+        Self {
+            displayed_slot: active_slot,
+            displayed_item: held_item,
+            bob_amplitude: 0.0,
+            equip_progress: 1.0,
+            eat_blend: 0.0,
+            last_eat_time: 0.0,
+            fishing_tilt: 0.0,
+            last_transform: Mat4::IDENTITY,
+        }
+    }
+
+    /// Snap-resets all blend weights to rest at `(active_slot, held_item)` (used on world load or respawn).
+    pub fn reset(&mut self, active_slot: usize, held_item: ItemId) {
+        self.displayed_slot = active_slot;
+        self.displayed_item = held_item;
+        self.bob_amplitude = 0.0;
+        self.equip_progress = 1.0;
+        self.eat_blend = 0.0;
+        self.last_eat_time = 0.0;
+        self.fishing_tilt = 0.0;
+        self.last_transform = Mat4::IDENTITY;
+    }
+
+    /// Returns the item currently visible in the viewmodel (swapping at the bottom of the equip dip).
+    pub fn displayed_item(&self) -> ItemId {
+        self.displayed_item
+    }
+
+    /// Returns the most recently computed camera-space animation transform.
+    pub fn transform(&self) -> Mat4 {
+        self.last_transform
+    }
+
+    /// Advances viewmodel animation state by one frame and returns the camera-space `anim_xform`.
+    pub fn update(&mut self, input: &ViewmodelAnimInput) -> Mat4 {
+        let dt = sanitize_nonneg(input.dt);
+
+        if input.active_slot != self.displayed_slot || input.held_item != self.displayed_item {
+            let needed_dt = self.equip_progress / EQUIP_DIP_SPEED;
+            if dt >= needed_dt {
+                let leftover_dt = dt - needed_dt;
+                self.displayed_slot = input.active_slot;
+                self.displayed_item = input.held_item;
+                self.equip_progress = (leftover_dt * EQUIP_RAISE_SPEED).min(1.0);
+            } else {
+                self.equip_progress = (self.equip_progress - dt * EQUIP_DIP_SPEED).max(0.0);
+            }
+        } else if self.equip_progress < 1.0 {
+            self.equip_progress = (self.equip_progress + dt * EQUIP_RAISE_SPEED).min(1.0);
+        }
+
+        if !input.view_bobbing {
+            self.bob_amplitude = 0.0;
+        } else if input.is_moving_on_ground {
+            self.bob_amplitude = (self.bob_amplitude + dt * BOB_BLEND_RATE).min(1.0);
+        } else {
+            self.bob_amplitude = (self.bob_amplitude - dt * BOB_BLEND_RATE).max(0.0);
+        }
+
+        if input.eating_progress.is_some() {
+            self.eat_blend = (self.eat_blend + dt * EAT_BLEND_IN_RATE).min(1.0);
+            self.last_eat_time = sanitize_nonneg(input.eating_time);
+        } else {
+            self.eat_blend = (self.eat_blend - dt * EAT_BLEND_OUT_RATE).max(0.0);
+            if self.eat_blend <= 0.0 {
+                self.last_eat_time = 0.0;
+            }
+        }
+
+        let is_fishing_rod = FishingRodKind::from_item(self.displayed_item).is_some();
+        if input.is_fishing_cast && is_fishing_rod {
+            self.fishing_tilt = (self.fishing_tilt + dt * FISHING_TILT_RATE).min(1.0);
+        } else {
+            self.fishing_tilt = (self.fishing_tilt - dt * FISHING_TILT_RATE).max(0.0);
+        }
+
+        let mut offset = Vec3::ZERO;
+        let mut yaw = 0.0_f32;
+        let mut pitch = 0.0_f32;
+        let mut roll = 0.0_f32;
+
+        let equip_dip = 1.0 - self.equip_progress;
+        if equip_dip > 0.0 {
+            offset.y -= 0.55 * equip_dip;
+        }
+
+        if input.view_bobbing && self.bob_amplitude > 0.0 {
+            let walk = if input.walk_distance.is_finite() {
+                input.walk_distance
+            } else {
+                0.0
+            };
+            let phase = walk * 2.0;
+            let amp = self.bob_amplitude;
+            offset += Vec3::new(
+                phase.sin() * 0.022 * amp,
+                (2.0 * phase).sin() * 0.016 * amp,
+                0.0,
+            );
+            pitch += (2.0 * phase).cos() * 0.020 * amp;
+            roll += -phase.sin() * 0.032 * amp;
+        }
+
+        let swing_weight = (1.0 - self.eat_blend).clamp(0.0, 1.0);
+        let swing = if input.swing_progress.is_finite() {
+            input.swing_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if swing > 0.0 && swing < 1.0 && swing_weight > 0.0 {
+            let swing_sin = (swing * std::f32::consts::PI).sin();
+            let swing_sqrt = (swing.sqrt() * std::f32::consts::PI).sin();
+            let swing_arc = (swing * std::f32::consts::TAU).sin();
+            offset += Vec3::new(
+                -0.22 * swing_sqrt,
+                0.05 * swing_arc - 0.03 * swing_sin,
+                -0.14 * swing_sin,
+            ) * swing_weight;
+            yaw += 0.65 * swing_sqrt * swing_weight;
+            pitch += -0.85 * swing_sin * swing_weight;
+            roll += 0.38 * swing_sqrt * swing_weight;
+        }
+
+        if self.eat_blend > 0.0 {
+            let chew_wave = (self.last_eat_time * 22.4).sin();
+            offset += Vec3::new(
+                -0.24 * self.eat_blend,
+                (0.14 + 0.032 * chew_wave) * self.eat_blend,
+                0.10 * self.eat_blend,
+            );
+            yaw += 0.35 * self.eat_blend;
+            pitch += (0.16 + 0.12 * chew_wave) * self.eat_blend;
+            roll += 0.25 * self.eat_blend;
+        }
+
+        if self.fishing_tilt > 0.0 {
+            offset += Vec3::new(-0.04, -0.02, -0.08) * self.fishing_tilt;
+            pitch += -0.45 * self.fishing_tilt;
+        }
+
+        let xform = compose_viewmodel_xform(offset, yaw, pitch, roll);
+        self.last_transform = xform;
+        xform
+    }
+}
 
 pub fn build_viewmodel_camera_uniform(
     aspect: f32,
@@ -525,6 +756,589 @@ mod tests {
         for (vb, va) in base_pick.vertices.iter().zip(anim_pick.vertices.iter()) {
             let diff = Vec3::from(va.position) - Vec3::from(vb.position);
             assert!((diff - delta).length() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_viewmodel_anim_state_rest_and_reset() {
+        let mut anim = crate::ViewmodelAnimState::new(2, ItemId::DIAMOND_PICKAXE);
+        assert_eq!(anim.displayed_item(), ItemId::DIAMOND_PICKAXE);
+
+        let rest_input = crate::ViewmodelAnimInput {
+            dt: 0.016,
+            active_slot: 2,
+            held_item: ItemId::DIAMOND_PICKAXE,
+            walk_distance: 0.0,
+            is_moving_on_ground: false,
+            view_bobbing: true,
+            swing_progress: 0.0,
+            eating_progress: None,
+            eating_time: 0.0,
+            is_fishing_cast: false,
+        };
+        let xform = anim.update(&rest_input);
+        assert_eq!(xform, Mat4::IDENTITY);
+        assert_eq!(anim.displayed_item(), ItemId::DIAMOND_PICKAXE);
+
+        anim.reset(0, ItemId::EMPTY);
+        assert_eq!(anim.displayed_item(), ItemId::EMPTY);
+        let empty_rest = crate::ViewmodelAnimInput {
+            active_slot: 0,
+            held_item: ItemId::EMPTY,
+            ..rest_input
+        };
+        assert_eq!(anim.update(&empty_rest), Mat4::IDENTITY);
+        assert_eq!(anim.displayed_item(), ItemId::EMPTY);
+    }
+
+    #[test]
+    fn test_viewmodel_walk_bobbing_figure_eight_and_view_bobbing_setting() {
+        let pivot = Vec3::new(0.42, -0.34, -0.60);
+        let mut anim = crate::ViewmodelAnimState::new(0, ItemId::STONE);
+
+        let mut walk_dist = 0.0_f32;
+        let mut min_x = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut min_y = f32::MAX;
+        let mut max_y = f32::MIN;
+        let mut prev_pos = pivot;
+        let dt = 0.016_f32;
+
+        // Walk for ~1.5 seconds (enough for smooth ramp-up and full stride cycle)
+        for i in 0..90 {
+            walk_dist += dt * 5.5;
+            let xf = anim.update(&crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 0,
+                held_item: ItemId::STONE,
+                walk_distance: walk_dist,
+                is_moving_on_ground: true,
+                view_bobbing: true,
+                swing_progress: 0.0,
+                eating_progress: None,
+                eating_time: 0.0,
+                is_fishing_cast: false,
+            });
+            let pos = xf.transform_point3(pivot);
+            assert!(pos.is_finite());
+            let delta = pos - pivot;
+            assert!(delta.length() < 0.15, "Bob offset too large: {:?}", delta);
+            if i > 0 {
+                assert!(
+                    (pos - prev_pos).length() < 0.03,
+                    "Walk bob jumped discontinuously: {:?} -> {:?}",
+                    prev_pos,
+                    pos
+                );
+            }
+            if i >= 15 {
+                min_x = min_x.min(delta.x);
+                max_x = max_x.max(delta.x);
+                min_y = min_y.min(delta.y);
+                max_y = max_y.max(delta.y);
+            }
+            prev_pos = pos;
+        }
+
+        // Figure-eight sway covers both negative & positive lateral X and vertical Y
+        assert!(min_x < -0.005 && max_x > 0.005, "Expected lateral sway, got [{}, {}]", min_x, max_x);
+        assert!(min_y < -0.004 && max_y > 0.004, "Expected vertical sway, got [{}, {}]", min_y, max_y);
+
+        // Stopping movement decays smoothly back to rest
+        let stop_first = anim.update(&crate::ViewmodelAnimInput {
+            dt,
+            active_slot: 0,
+            held_item: ItemId::STONE,
+            walk_distance: walk_dist,
+            is_moving_on_ground: false,
+            view_bobbing: true,
+            ..Default::default()
+        });
+        assert!((stop_first.transform_point3(pivot) - prev_pos).length() < 0.03);
+        let mut final_stop = stop_first;
+        for _ in 0..60 {
+            final_stop = anim.update(&crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 0,
+                held_item: ItemId::STONE,
+                walk_distance: walk_dist,
+                is_moving_on_ground: false,
+                view_bobbing: true,
+                ..Default::default()
+            });
+        }
+        assert!(final_stop.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+
+        // Disabling view_bobbing yields strictly zero bob offset (even while moving on ground)
+        let mut no_bob_anim = crate::ViewmodelAnimState::new(0, ItemId::STONE);
+        for step in 1..=30 {
+            let xf = no_bob_anim.update(&crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 0,
+                held_item: ItemId::STONE,
+                walk_distance: step as f32 * 0.15,
+                is_moving_on_ground: true,
+                view_bobbing: false,
+                ..Default::default()
+            });
+            assert_eq!(xf, Mat4::IDENTITY, "view_bobbing=false must produce zero bob");
+        }
+
+        // Toggling view_bobbing off mid-walk also zeroes bob immediately
+        let mut toggled_anim = crate::ViewmodelAnimState::new(0, ItemId::STONE);
+        for step in 1..=20 {
+            toggled_anim.update(&crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 0,
+                held_item: ItemId::STONE,
+                walk_distance: step as f32 * 0.15,
+                is_moving_on_ground: true,
+                view_bobbing: true,
+                ..Default::default()
+            });
+        }
+        let disabled_xf = toggled_anim.update(&crate::ViewmodelAnimInput {
+            dt,
+            active_slot: 0,
+            held_item: ItemId::STONE,
+            walk_distance: 21.0 * 0.15,
+            is_moving_on_ground: true,
+            view_bobbing: false,
+            ..Default::default()
+        });
+        assert_eq!(disabled_xf, Mat4::IDENTITY);
+    }
+
+    #[test]
+    fn test_viewmodel_swing_arc_arm_and_items_within_frustum() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+        let app = CharacterAppearance::default();
+
+        let mut anim = crate::ViewmodelAnimState::new(0, ItemId::EMPTY);
+        let rest = anim.update(&crate::ViewmodelAnimInput {
+            dt: 0.016,
+            active_slot: 0,
+            held_item: ItemId::EMPTY,
+            swing_progress: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(rest, Mat4::IDENTITY);
+
+        let rest_arm = build_first_person_arm_mesh(&app, [1.0, 0.0], rest);
+        let rest_arm_center = rest_arm
+            .vertices
+            .iter()
+            .fold(Vec3::ZERO, |acc, v| acc + Vec3::from(v.position))
+            / rest_arm.vertices.len() as f32;
+
+        let mid = anim.update(&crate::ViewmodelAnimInput {
+            dt: 0.016,
+            active_slot: 0,
+            held_item: ItemId::EMPTY,
+            swing_progress: 0.45,
+            ..Default::default()
+        });
+        assert_ne!(mid, Mat4::IDENTITY);
+
+        let swing_arm = build_first_person_arm_mesh(&app, [1.0, 0.0], mid);
+        let swing_arm_center = swing_arm
+            .vertices
+            .iter()
+            .fold(Vec3::ZERO, |acc, v| acc + Vec3::from(v.position))
+            / swing_arm.vertices.len() as f32;
+        assert!(
+            swing_arm_center.x < rest_arm_center.x - 0.05
+                && swing_arm_center.z < rest_arm_center.z - 0.03,
+            "Expected arm swing inward/forward: rest={:?}, swing={:?}",
+            rest_arm_center,
+            swing_arm_center
+        );
+
+        // Verify arm vertices remain in viewmodel frustum across full swing arc
+        for p in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let xf = anim.update(&crate::ViewmodelAnimInput {
+                dt: 0.016,
+                active_slot: 0,
+                held_item: ItemId::EMPTY,
+                swing_progress: p,
+                ..Default::default()
+            });
+            let m = build_first_person_arm_mesh(&app, [1.0, 0.0], xf);
+            for v in &m.vertices {
+                assert!(v.position[2] < -VIEWMODEL_ZNEAR && v.position[2] > -VIEWMODEL_ZFAR);
+            }
+        }
+
+        // Verify swing_progress = 1.0 returns smoothly to rest
+        let end_xf = anim.update(&crate::ViewmodelAnimInput {
+            dt: 0.016,
+            active_slot: 0,
+            held_item: ItemId::EMPTY,
+            swing_progress: 1.0,
+            ..Default::default()
+        });
+        assert!(end_xf.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+
+        // Held Item Models also swing inward/forward with non-zero 3D rotation and stay inside frustum
+        for item_id in [ItemId::DIAMOND_PICKAXE, ItemId::STONE, ItemId::TORCH] {
+            let mut item_anim = crate::ViewmodelAnimState::new(1, item_id);
+            let rest_item = build_first_person_item_mesh(item_id, &cache, [1.0, 0.0], Mat4::IDENTITY);
+            let rest_center = rest_item
+                .vertices
+                .iter()
+                .fold(Vec3::ZERO, |acc, v| acc + Vec3::from(v.position))
+                / rest_item.vertices.len() as f32;
+
+            let xf = item_anim.update(&crate::ViewmodelAnimInput {
+                dt: 0.016,
+                active_slot: 1,
+                held_item: item_id,
+                swing_progress: 0.45,
+                ..Default::default()
+            });
+            // Non-trivial rotation verified on vector transformation
+            assert!((xf.transform_vector3(Vec3::Y) - Vec3::Y).length() > 0.1);
+
+            let swung = build_first_person_item_mesh(item_id, &cache, [1.0, 0.0], xf);
+            let swung_center = swung
+                .vertices
+                .iter()
+                .fold(Vec3::ZERO, |acc, v| acc + Vec3::from(v.position))
+                / swung.vertices.len() as f32;
+            assert!(
+                swung_center.x < rest_center.x - 0.05 && swung_center.z < rest_center.z - 0.03,
+                "Expected {:?} swing inward/forward: rest={:?}, swung={:?}",
+                item_id,
+                rest_center,
+                swung_center
+            );
+            for v in &swung.vertices {
+                assert!(v.position[2] < -VIEWMODEL_ZNEAR && v.position[2] > -VIEWMODEL_ZFAR);
+            }
+        }
+    }
+
+    #[test]
+    fn test_viewmodel_hotbar_equip_dip_and_raise_swap_timing() {
+        let pivot = Vec3::new(0.42, -0.34, -0.60);
+        let dt = 0.016_f32;
+        let mut anim = crate::ViewmodelAnimState::new(0, ItemId::STONE);
+
+        // 1. Switch slot 0 (STONE) -> slot 1 (DIAMOND_SWORD)
+        let mut ys = Vec::new();
+        let mut items = Vec::new();
+        for _ in 0..40 {
+            let xf = anim.update(&crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 1,
+                held_item: ItemId::DIAMOND_SWORD,
+                ..Default::default()
+            });
+            ys.push(xf.transform_point3(pivot).y - pivot.y);
+            items.push(anim.displayed_item());
+        }
+
+        // Find the bottom of the dip (minimum Y)
+        let (min_idx, &min_y) = ys
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+            .unwrap();
+        assert!(min_y < -0.35, "Expected significant downward dip, got {}", min_y);
+        assert!(min_idx > 2, "Expected multi-frame dip before bottom, got idx={}", min_idx);
+
+        // Before bottom: old item stays displayed and Y strictly decreases
+        for i in 0..min_idx {
+            assert_eq!(items[i], ItemId::STONE, "Swapped too early at frame {}", i);
+            if i > 0 {
+                assert!(ys[i] < ys[i - 1], "Dip should descend smoothly at frame {}", i);
+            }
+        }
+
+        // At and after bottom: new item is displayed and Y rises smoothly back to 0
+        assert_eq!(items[min_idx], ItemId::DIAMOND_SWORD);
+        for i in (min_idx + 1)..ys.len() {
+            assert_eq!(items[i], ItemId::DIAMOND_SWORD);
+            assert!(ys[i] >= ys[i - 1] - 1e-6, "Raise should ascend smoothly at frame {}", i);
+        }
+        assert!(ys.last().unwrap().abs() < 1e-5, "Should settle back to rest, got {}", ys.last().unwrap());
+
+        // 2. Same slot item change (EMPTY <-> APPLE) triggers equip dip-and-raise
+        let mut pickup = crate::ViewmodelAnimState::new(3, ItemId::EMPTY);
+        let first_dip = pickup.update(&crate::ViewmodelAnimInput {
+            dt,
+            active_slot: 3,
+            held_item: ItemId::APPLE,
+            ..Default::default()
+        });
+        assert!(first_dip.transform_point3(pivot).y < pivot.y - 0.01);
+        assert_eq!(pickup.displayed_item(), ItemId::EMPTY);
+        for _ in 0..30 {
+            pickup.update(&crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 3,
+                held_item: ItemId::APPLE,
+                ..Default::default()
+            });
+        }
+        assert_eq!(pickup.displayed_item(), ItemId::APPLE);
+
+        // 3. Switching slots with identical item IDs (slot 0 STONE -> slot 1 STONE) still dips
+        let mut same_id = crate::ViewmodelAnimState::new(0, ItemId::STONE);
+        let dip_same = same_id.update(&crate::ViewmodelAnimInput {
+            dt,
+            active_slot: 1,
+            held_item: ItemId::STONE,
+            ..Default::default()
+        });
+        assert!(dip_same.transform_point3(pivot).y < pivot.y - 0.01);
+
+        // 4. Reverting mid-dip reverses smoothly back up without snapping
+        let mut revert = crate::ViewmodelAnimState::new(0, ItemId::STONE);
+        let mut y_mid = 0.0;
+        for _ in 0..3 {
+            y_mid = revert
+                .update(&crate::ViewmodelAnimInput {
+                    dt,
+                    active_slot: 1,
+                    held_item: ItemId::DIAMOND_SWORD,
+                    ..Default::default()
+                })
+                .transform_point3(pivot)
+                .y;
+        }
+        assert_eq!(revert.displayed_item(), ItemId::STONE);
+        let y_back = revert
+            .update(&crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 0,
+                held_item: ItemId::STONE,
+                ..Default::default()
+            })
+            .transform_point3(pivot)
+            .y;
+        assert!(y_back > y_mid && (y_back - y_mid).abs() < 0.12);
+        assert_eq!(revert.displayed_item(), ItemId::STONE);
+    }
+
+    #[test]
+    fn test_viewmodel_eating_drinking_motion_swing_damping_and_cancel() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+        let pivot = Vec3::new(0.42, -0.34, -0.60);
+        let dt = 0.016_f32;
+
+        for consumable in [ItemId::APPLE, ItemId::HERBAL_TEA] {
+            let mut anim = crate::ViewmodelAnimState::new(0, consumable);
+            let mut ys = Vec::new();
+            let mut last_pos = pivot;
+
+            for step in 1..=35 {
+                let t = step as f32 * dt;
+                let xf = anim.update(&crate::ViewmodelAnimInput {
+                    dt,
+                    active_slot: 0,
+                    held_item: consumable,
+                    eating_progress: Some((t / 1.2).min(1.0)),
+                    eating_time: t,
+                    ..Default::default()
+                });
+                let pos = xf.transform_point3(pivot);
+                ys.push(pos.y - pivot.y);
+                assert!((pos - last_pos).length() < 0.08, "Eating step jumped abruptly");
+                last_pos = pos;
+
+                let mesh = build_first_person_item_mesh(consumable, &cache, [1.0, 0.0], xf);
+                for v in &mesh.vertices {
+                    assert!(v.position[2] < -VIEWMODEL_ZNEAR && v.position[2] > -VIEWMODEL_ZFAR);
+                }
+            }
+
+            // Moves inward (-X) and upward (+Y) toward mouth
+            assert!(last_pos.x < pivot.x - 0.10, "Expected inward shift for {:?}", consumable);
+            assert!(last_pos.y > pivot.y + 0.05, "Expected upward shift for {:?}", consumable);
+
+            // Rhythmic chew oscillation occurs once blended in
+            let chew_min = ys[10..].iter().copied().fold(f32::MAX, f32::min);
+            let chew_max = ys[10..].iter().copied().fold(f32::MIN, f32::max);
+            assert!(
+                chew_max - chew_min > 0.015,
+                "Expected rhythmic chew bobbing for {:?}, span={}",
+                consumable,
+                chew_max - chew_min
+            );
+
+            // Canceling mid-chew returns smoothly without a snap
+            let cancel_first = anim.update(&crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 0,
+                held_item: consumable,
+                eating_progress: None,
+                eating_time: 0.0,
+                ..Default::default()
+            });
+            let first_cancel_pos = cancel_first.transform_point3(pivot);
+            assert!(
+                (first_cancel_pos - last_pos).length() < 0.08,
+                "Cancel snapped abruptly: {:?} -> {:?}",
+                last_pos,
+                first_cancel_pos
+            );
+
+            let mut settle = cancel_first;
+            for _ in 0..40 {
+                settle = anim.update(&crate::ViewmodelAnimInput {
+                    dt,
+                    active_slot: 0,
+                    held_item: consumable,
+                    eating_progress: None,
+                    eating_time: 0.0,
+                    ..Default::default()
+                });
+            }
+            assert!(settle.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+        }
+
+        // Crunch punch_timer pulse (swing_progress) is damped/suppressed during eating
+        let mut normal_swing = crate::ViewmodelAnimState::new(0, ItemId::APPLE);
+        let normal_0 = normal_swing.update(&crate::ViewmodelAnimInput {
+            dt,
+            active_slot: 0,
+            held_item: ItemId::APPLE,
+            swing_progress: 0.0,
+            ..Default::default()
+        });
+        let normal_half = normal_swing.update(&crate::ViewmodelAnimInput {
+            dt,
+            active_slot: 0,
+            held_item: ItemId::APPLE,
+            swing_progress: 0.5,
+            ..Default::default()
+        });
+        let normal_delta = (normal_half.transform_point3(pivot) - normal_0.transform_point3(pivot)).length();
+
+        let mut eat_a = crate::ViewmodelAnimState::new(0, ItemId::APPLE);
+        let mut eat_b = crate::ViewmodelAnimState::new(0, ItemId::APPLE);
+        for step in 1..=20 {
+            let t = step as f32 * dt;
+            let base_in = crate::ViewmodelAnimInput {
+                dt,
+                active_slot: 0,
+                held_item: ItemId::APPLE,
+                eating_progress: Some(t / 1.2),
+                eating_time: t,
+                ..Default::default()
+            };
+            eat_a.update(&base_in);
+            eat_b.update(&base_in);
+        }
+        let eat_no_swing = eat_a.update(&crate::ViewmodelAnimInput {
+            dt,
+            active_slot: 0,
+            held_item: ItemId::APPLE,
+            eating_progress: Some(0.4),
+            eating_time: 0.4,
+            swing_progress: 0.0,
+            ..Default::default()
+        });
+        let eat_with_crunch_swing = eat_b.update(&crate::ViewmodelAnimInput {
+            dt,
+            active_slot: 0,
+            held_item: ItemId::APPLE,
+            eating_progress: Some(0.4),
+            eating_time: 0.4,
+            swing_progress: 0.5,
+            ..Default::default()
+        });
+        let eat_delta = (eat_with_crunch_swing.transform_point3(pivot) - eat_no_swing.transform_point3(pivot)).length();
+        assert!(
+            eat_delta < normal_delta * 0.25,
+            "Expected eating to suppress/damp swing pulse: eat_delta={}, normal_delta={}",
+            eat_delta,
+            normal_delta
+        );
+    }
+
+    #[test]
+    fn test_viewmodel_fishing_rod_cast_tilt_and_non_rod_invariance() {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = ItemModelCache::build(&atlas, &block_reg, &item_reg);
+        let pivot = Vec3::new(0.42, -0.34, -0.60);
+        let dt = 0.016_f32;
+
+        for rod_id in [
+            ItemId::WOODEN_FISHING_ROD,
+            ItemId::COPPER_FISHING_ROD,
+            ItemId::IRON_FISHING_ROD,
+            ItemId::DIAMOND_FISHING_ROD,
+        ] {
+            let mut anim = crate::ViewmodelAnimState::new(0, rod_id);
+            let mut last_xf = Mat4::IDENTITY;
+            let mut prev_z_up = 0.0_f32;
+
+            for _ in 1..=25 {
+                let xf = anim.update(&crate::ViewmodelAnimInput {
+                    dt,
+                    active_slot: 0,
+                    held_item: rod_id,
+                    is_fishing_cast: true,
+                    ..Default::default()
+                });
+                let up_dir = xf.transform_vector3(Vec3::Y);
+                assert!(up_dir.z <= prev_z_up + 1e-6, "Tilt should pitch smoothly forward (-Z)");
+                prev_z_up = up_dir.z;
+                last_xf = xf;
+
+                let mesh = build_first_person_item_mesh(rod_id, &cache, [1.0, 0.0], xf);
+                for v in &mesh.vertices {
+                    assert!(v.position[2] < -VIEWMODEL_ZNEAR && v.position[2] > -VIEWMODEL_ZFAR);
+                }
+            }
+
+            // Cast tilt pitches forward (-Z for up-axis) and shifts forward (-Z)
+            let cast_up = last_xf.transform_vector3(Vec3::Y);
+            assert!(
+                cast_up.z < -0.25,
+                "Expected forward pitch on {:?}, got up_dir={:?}",
+                rod_id,
+                cast_up
+            );
+            assert!(last_xf.transform_point3(pivot).z < pivot.z - 0.02);
+
+            // Reeling in returns smoothly to rest
+            let mut reel_xf = last_xf;
+            for _ in 0..35 {
+                reel_xf = anim.update(&crate::ViewmodelAnimInput {
+                    dt,
+                    active_slot: 0,
+                    held_item: rod_id,
+                    is_fishing_cast: false,
+                    ..Default::default()
+                });
+            }
+            assert!(reel_xf.abs_diff_eq(Mat4::IDENTITY, 1e-5));
+        }
+
+        // Bow and non-rod items never trigger fishing cast tilt
+        for non_rod in [ItemId::BOW, ItemId::DIAMOND_SWORD, ItemId::EMPTY] {
+            let mut anim = crate::ViewmodelAnimState::new(0, non_rod);
+            for _ in 0..20 {
+                let xf = anim.update(&crate::ViewmodelAnimInput {
+                    dt,
+                    active_slot: 0,
+                    held_item: non_rod,
+                    is_fishing_cast: true,
+                    ..Default::default()
+                });
+                assert_eq!(xf, Mat4::IDENTITY, "{:?} must not apply fishing cast tilt", non_rod);
+            }
         }
     }
 }
