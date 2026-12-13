@@ -345,6 +345,8 @@ pub struct AppState {
     pub wind_turbine_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub player_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub player_held_items_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub player_held_items_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub player_held_items_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub preview_character_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub viewmodel_arm_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub viewmodel_item_opaque_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
@@ -1864,6 +1866,12 @@ impl ApplicationHandler for BlockGameApp {
             ),
             player_held_items_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Player Held Items Mesh",
+            ),
+            player_held_items_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+                "Dynamic Player Held Items Cutout Mesh",
+            ),
+            player_held_items_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+                "Dynamic Player Held Items Translucent Mesh",
             ),
             preview_character_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Character Preview Mesh",
@@ -9782,9 +9790,10 @@ impl BlockGameApp {
 
                 // Upload dynamic 3D Item Drops meshes across opaque, cutout, and translucent passes
                 if !state.world_manager.item_drops.is_empty() {
-                    let drops_mesh = blockgame_render::build_item_drops_mesh_from_cache(
+                    let drops_mesh = blockgame_render::build_item_drops_mesh_from_cache_lit(
                         &state.world_manager.item_drops,
                         &state.item_model_cache,
+                        |pos| state.world_manager.sample_light_at(pos),
                     );
                     state.item_drop_dynamic_mesh.update(
                         &state.device,
@@ -10007,20 +10016,36 @@ impl BlockGameApp {
                         &players_mesh.vertices,
                         &players_mesh.indices,
                     );
-                    let held_items_mesh = blockgame_render::build_player_held_items_mesh(
-                        &players_to_render,
-                        &state.item_registry,
-                        state.total_time,
-                    );
+                    let held_items_mesh =
+                        blockgame_render::build_player_held_items_mesh_from_cache_lit(
+                            &players_to_render,
+                            &state.item_model_cache,
+                            state.total_time,
+                            |pos| state.world_manager.sample_light_at(pos),
+                        );
                     state.player_held_items_dynamic_mesh.update(
                         &state.device,
                         &state.queue,
                         &held_items_mesh.vertices,
                         &held_items_mesh.indices,
                     );
+                    state.player_held_items_cutout_dynamic_mesh.update(
+                        &state.device,
+                        &state.queue,
+                        &held_items_mesh.cutout_vertices,
+                        &held_items_mesh.cutout_indices,
+                    );
+                    state.player_held_items_translucent_dynamic_mesh.update(
+                        &state.device,
+                        &state.queue,
+                        &held_items_mesh.water_vertices,
+                        &held_items_mesh.water_indices,
+                    );
                 } else {
                     state.player_dynamic_mesh.clear();
                     state.player_held_items_dynamic_mesh.clear();
+                    state.player_held_items_cutout_dynamic_mesh.clear();
+                    state.player_held_items_translucent_dynamic_mesh.clear();
                 }
 
                 // Upload live 3D Character Creator turntable preview mesh when on CharacterCreator screen
@@ -10256,13 +10281,14 @@ impl BlockGameApp {
                             Some(state.camera.position),
                         );
 
-                    // Render opaque 3D entities (animals, monsters, arrows, falling blocks, rotors, item drops)
+                    // Render opaque 3D entities (animals, monsters, arrows, falling blocks, rotors, item drops, held items)
                     state.animal_dynamic_mesh.draw(&mut render_pass);
                     state.monster_dynamic_mesh.draw(&mut render_pass);
                     state.arrow_dynamic_mesh.draw(&mut render_pass);
                     state.falling_block_dynamic_mesh.draw(&mut render_pass);
                     state.wind_turbine_dynamic_mesh.draw(&mut render_pass);
                     state.item_drop_dynamic_mesh.draw(&mut render_pass);
+                    state.player_held_items_dynamic_mesh.draw(&mut render_pass);
 
                     // Render alpha-cutout terrain (leaves, glass, flowers, tall grass, crops) and cutout item meshes
                     render_pass.set_pipeline(&state.pipeline.cutout_pipeline);
@@ -10278,7 +10304,7 @@ impl BlockGameApp {
 
                     // Render cutout 3D item drops & held items
                     state.item_drop_cutout_dynamic_mesh.draw(&mut render_pass);
-                    state.player_held_items_dynamic_mesh.draw(&mut render_pass);
+                    state.player_held_items_cutout_dynamic_mesh.draw(&mut render_pass);
 
                     // Render 3D stylized low-poly player characters (dedicated vertex-colored pass)
                     if state.player_dynamic_mesh.index_count > 0 {
@@ -10311,7 +10337,7 @@ impl BlockGameApp {
                         }
                     }
 
-                    // Render translucent water, ice, and translucent item drops after all opaque geometry
+                    // Render translucent water, ice, item drops, and held items after all opaque geometry
                     render_pass.set_pipeline(&state.pipeline.water_pipeline);
                     render_pass.set_bind_group(0, &state.pipeline.camera_bind_group, &[]);
                     render_pass.set_bind_group(1, &state.pipeline.texture_bind_group, &[]);
@@ -10323,6 +10349,7 @@ impl BlockGameApp {
                             Some(state.camera.position),
                         );
                     state.item_drop_translucent_dynamic_mesh.draw(&mut render_pass);
+                    state.player_held_items_translucent_dynamic_mesh.draw(&mut render_pass);
                 }
 
                 // Live 3D Character Creator Turntable Preview Pass (sub-viewport on left side)
