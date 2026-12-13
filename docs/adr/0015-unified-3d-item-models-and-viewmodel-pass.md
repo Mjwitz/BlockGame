@@ -1,0 +1,17 @@
+# Unified 3D Item Models and Depth-Cleared First-Person Viewmodel Pass
+
+`blockgame_render` renders tools, items, and held blocks across first-person, third-person (F5 self, remote players, Village NPCs), and world item drops using a single cached 3D Item Model system built at runtime from `BlockRegistry` geometries and CPU pixel-extruded `32×32` `TextureAtlas` sprites (`1/16` proportional depth, `alpha >= 128` cutoff, edge-merged). First-person renders in a dedicated depth-cleared viewmodel pass with a fixed viewmodel FOV independent of the world FOV setting—drawing the player's stylized `CharacterPipeline` arm (ADR-0001) when empty-handed and hiding the arm to draw only the transformed `VoxelPipeline` Item Model when holding an item—while replacing the legacy 2D HUD held-item code in `ui.rs` and sampling cached per-chunk world `(sunlight, blocklight)` across first-person, third-person characters, and item drops.
+
+## Considered Options
+
+- **Keep and expand 2D screen-space HUD drawing in `ui.rs`**: Avoids a 3D viewmodel pass and pixel extrusion, but forces per-item manual 2D projection code (~2,300 lines already), cannot integrate with world day/night or cave lighting, and diverges completely from third-person and dropped-item visuals.
+- **Author external JSON/glTF 3D item models**: Matches Minecraft's resource-pack data model, but introduces external asset pipelines, per-item model maintenance across 280+ items, and larger desktop/WASM payloads compared to extruding directly from the existing `TextureAtlas`.
+- **Blocky Minecraft-style first-person arm**: Simpler than reusing `CharacterMesh`, but contradicts ADR-0001's stylized low-poly character silhouette and duplicates `CharacterAppearance` sleeve/skin logic.
+- **Render held items in the main world depth buffer without clearing depth**: Avoids a second render pass, but causes tools and blocks to clip into adjacent walls whenever the player stands close to terrain.
+
+## Consequences
+
+- Volumetric/shaped placeable blocks (full cubes, stairs, oak fence, torch, bed, solar panels, wind turbine, power/storage cables) use true 3D block geometry with directional textures (routing translucent blocks like Ice through alpha blending), while flat/cross-quad placeables (flowers, tall grass, crops, sugar cane, seagrass, dripstone, glow crystal, oak door, lily pad), `Miner's Lantern`, and all non-block items use runtime-extruded `icon_tile` meshes cached once from `TextureAtlas`.
+- Every item maps to one of six display transform presets (`Block`, `Handheld`, `FishingRod`, `Bow`, `Torch`, `Generated`) applied relative to the camera (first-person), right-hand rig anchor (third-person), or spinning ground origin (item drops); handedness settings and an Off-Hand slot remain out of scope for now.
+- Retaining the 4 KB `ChunkLightMap` per meshed chunk enables real cave/torch `(sunlight, blocklight)` sampling for the first-person viewmodel, third-person characters/held items, and dropped items; emissive items (`Torch`, `Glow Crystal`, `Sea Lantern`, `Lava Bucket`, `Miner's Lantern`, `Jack o' Lantern`, `Electric Lamp`) are self-illuminated only and do not cast dynamic real-time light onto surrounding terrain.
+- Hotbar and inventory slots remain crisp 2D atlas icons, `Enhancement` indicators remain UI-only (no 3D glint shader or `PlayerModelState` wire-protocol change), the redundant held-item stack badge is removed, and the first-person viewmodel is suppressed in F5 third-person, death, and menu screens.

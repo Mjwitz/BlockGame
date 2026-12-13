@@ -119,6 +119,65 @@ impl DynamicMeshBuffers {
     }
 }
 
+/// Reusable dynamic GPU mesh triplet for opaque, alpha-cutout, and translucent `ChunkMesh` passes.
+pub struct MultiPassDynamicMesh {
+    pub opaque: DynamicMeshBuffers,
+    pub cutout: DynamicMeshBuffers,
+    pub translucent: DynamicMeshBuffers,
+}
+
+impl MultiPassDynamicMesh {
+    pub fn new(
+        opaque_label: &'static str,
+        cutout_label: &'static str,
+        translucent_label: &'static str,
+    ) -> Self {
+        Self {
+            opaque: DynamicMeshBuffers::new(opaque_label),
+            cutout: DynamicMeshBuffers::new(cutout_label),
+            translucent: DynamicMeshBuffers::new(translucent_label),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.opaque.index_count == 0
+            && self.cutout.index_count == 0
+            && self.translucent.index_count == 0
+    }
+
+    pub fn update_from_chunk_mesh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: &ChunkMesh,
+    ) {
+        self.opaque
+            .update(device, queue, &mesh.vertices, &mesh.indices);
+        self.cutout
+            .update(device, queue, &mesh.cutout_vertices, &mesh.cutout_indices);
+        self.translucent
+            .update(device, queue, &mesh.water_vertices, &mesh.water_indices);
+    }
+
+    pub fn clear(&mut self) {
+        self.opaque.clear();
+        self.cutout.clear();
+        self.translucent.clear();
+    }
+
+    pub fn draw_opaque<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
+        self.opaque.draw(render_pass);
+    }
+
+    pub fn draw_cutout<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
+        self.cutout.draw(render_pass);
+    }
+
+    pub fn draw_translucent<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
+        self.translucent.draw(render_pass);
+    }
+}
+
 pub struct VoxelPipeline {
     pub render_pipeline: wgpu::RenderPipeline,
     pub cutout_pipeline: wgpu::RenderPipeline,
@@ -127,6 +186,8 @@ pub struct VoxelPipeline {
     pub camera_buffer: wgpu::Buffer,
     pub camera_bind_group: wgpu::BindGroup,
     pub camera_bind_group_layout: wgpu::BindGroupLayout,
+    pub viewmodel_camera_buffer: wgpu::Buffer,
+    pub viewmodel_camera_bind_group: wgpu::BindGroup,
     pub texture_bind_group: wgpu::BindGroup,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
 }
@@ -173,6 +234,22 @@ impl VoxelPipeline {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: camera_buffer.as_entire_binding(),
+            }],
+        });
+
+        let viewmodel_camera_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Viewmodel Camera Buffer"),
+                contents: bytemuck::cast_slice(&[initial_uniform]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let viewmodel_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Viewmodel Camera Bind Group"),
+            layout: &camera_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: viewmodel_camera_buffer.as_entire_binding(),
             }],
         });
 
@@ -458,6 +535,8 @@ impl VoxelPipeline {
             camera_buffer,
             camera_bind_group,
             camera_bind_group_layout,
+            viewmodel_camera_buffer,
+            viewmodel_camera_bind_group,
             texture_bind_group,
             texture_bind_group_layout,
         }
@@ -465,6 +544,14 @@ impl VoxelPipeline {
 
     pub fn update_camera(&self, queue: &wgpu::Queue, uniform: &CameraUniform) {
         queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&[*uniform]));
+    }
+
+    pub fn update_viewmodel_camera(&self, queue: &wgpu::Queue, uniform: &CameraUniform) {
+        queue.write_buffer(
+            &self.viewmodel_camera_buffer,
+            0,
+            bytemuck::cast_slice(&[*uniform]),
+        );
     }
 
     fn upload_mesh_buffers(
@@ -570,4 +657,29 @@ pub fn create_depth_texture(
     let texture = device.create_texture(&desc);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_multi_pass_dynamic_mesh_init_and_clear() {
+        let mut bundle = MultiPassDynamicMesh::new("Test Opaque", "Test Cutout", "Test Translucent");
+        assert!(bundle.is_empty());
+        assert_eq!(bundle.opaque.label, "Test Opaque");
+        assert_eq!(bundle.cutout.label, "Test Cutout");
+        assert_eq!(bundle.translucent.label, "Test Translucent");
+
+        bundle.opaque.index_count = 6;
+        bundle.cutout.index_count = 12;
+        bundle.translucent.index_count = 18;
+        assert!(!bundle.is_empty());
+
+        bundle.clear();
+        assert!(bundle.is_empty());
+        assert_eq!(bundle.opaque.index_count, 0);
+        assert_eq!(bundle.cutout.index_count, 0);
+        assert_eq!(bundle.translucent.index_count, 0);
+    }
 }

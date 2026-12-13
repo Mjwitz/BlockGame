@@ -134,6 +134,11 @@ impl ChunkLightMap {
     pub fn raw_data(&self) -> &[u8; CHUNK_VOLUME] {
         &self.data
     }
+
+    #[inline]
+    pub fn into_raw_data(self) -> Box<[u8; CHUNK_VOLUME]> {
+        Box::new(self.data)
+    }
 }
 
 const PAD: i32 = 15;
@@ -160,9 +165,20 @@ where
     let mut light_map = ChunkLightMap::new();
     let mut sun_queue = VecDeque::new();
 
-    // 1. Vertical Sunlight Pass: cast rays down from the ceiling
+    // 1. Vertical Sunlight Pass: cast rays down from the world sky ceiling
+    let top_rel_y = (crate::chunk::VERTICAL_CHUNKS - chunk.pos.0.y) * CHUNK_SIZE_Y as i32;
     for z in 0..CHUNK_SIZE_Z {
         for x in 0..CHUNK_SIZE_X {
+            let mut sky_blocked = false;
+            for above_y in (CHUNK_SIZE_Y as i32)..top_rel_y {
+                if !registry.is_transparent(query_block(x as i32, above_y, z as i32)) {
+                    sky_blocked = true;
+                    break;
+                }
+            }
+            if sky_blocked {
+                continue;
+            }
             for y in (0..CHUNK_SIZE_Y).rev() {
                 let block = chunk.get_unchecked(x, y, z);
                 if registry.is_transparent(block) {
@@ -405,5 +421,39 @@ mod tests {
         // Boundary accessor get_block_rel also reflects the source
         assert_eq!(light.get_block_rel(-1, 5, 8), 14);
         assert_eq!(light.get_block_rel(0, 5, 8), 13);
+    }
+
+    #[test]
+    fn test_cross_chunk_ceiling_blocks_sunlight_in_all_air_cave_chunk() {
+        let registry = BlockRegistry::new();
+        let cave_chunk = Chunk::new(ChunkPos::new(0, 1, 0));
+
+        // Upper chunk at y = 32 (rel_y = 16) forms a solid stone roof for x >= 1, leaving x == 0 open sky
+        let light = calculate_chunk_lighting_with_sources(
+            &cave_chunk,
+            &registry,
+            &[],
+            |x, y, _z| {
+                if y >= 16 && x >= 1 {
+                    BlockId::STONE
+                } else {
+                    BlockId::AIR
+                }
+            },
+        );
+
+        assert_eq!(light.get_sun(0, 8, 8), 15, "Open-sky column must remain full sunlight");
+        assert_eq!(light.get_sun(1, 8, 8), 14, "Lateral diffusion should attenuate by 1 step");
+        assert_eq!(
+            light.get_sun(15, 8, 8),
+            0,
+            "Deep cave interior under upper-chunk stone roof must have 0 sunlight"
+        );
+        let raw = light.raw_data();
+        assert_eq!(raw.len(), CHUNK_VOLUME);
+        assert_eq!(LightValue(raw[Chunk::index(15, 8, 8)]).sun(), 0);
+        let boxed = light.into_raw_data();
+        assert_eq!(LightValue(boxed[Chunk::index(0, 8, 8)]).sun(), 15);
+        assert_eq!(LightValue(boxed[Chunk::index(15, 8, 8)]).sun(), 0);
     }
 }
