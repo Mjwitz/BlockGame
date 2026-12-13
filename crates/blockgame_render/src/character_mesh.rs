@@ -118,7 +118,7 @@ impl CharacterMesh {
     /// Appends a tapered 4-sided frustum spanning `y0..=y1` with bottom half-extents `(bx, bz)`
     /// and top half-extents `(tx, tz)` centered around `(cx, cz)`.
     #[allow(clippy::too_many_arguments)]
-    fn add_tapered_prism(
+    pub(crate) fn add_tapered_prism(
         &mut self,
         xform: Mat4,
         cx: f32,
@@ -242,20 +242,20 @@ impl CharacterMesh {
 
 /// Anatomical dimensions derived from a character's `BodyFrame`.
 #[derive(Debug, Clone, Copy)]
-struct FrameDimensions {
-    shoulder_half_x: f32,
-    chest_half_x: f32,
-    chest_half_z: f32,
-    waist_half_x: f32,
-    waist_half_z: f32,
-    hip_half_x: f32,
-    hip_half_z: f32,
-    arm_half: f32,
-    leg_half: f32,
-    leg_offset_x: f32,
+pub(crate) struct FrameDimensions {
+    pub(crate) shoulder_half_x: f32,
+    pub(crate) chest_half_x: f32,
+    pub(crate) chest_half_z: f32,
+    pub(crate) waist_half_x: f32,
+    pub(crate) waist_half_z: f32,
+    pub(crate) hip_half_x: f32,
+    pub(crate) hip_half_z: f32,
+    pub(crate) arm_half: f32,
+    pub(crate) leg_half: f32,
+    pub(crate) leg_offset_x: f32,
 }
 
-fn frame_dimensions(frame: BodyFrame) -> FrameDimensions {
+pub(crate) fn frame_dimensions(frame: BodyFrame) -> FrameDimensions {
     match frame {
         BodyFrame::Masculine => FrameDimensions {
             shoulder_half_x: 0.255,

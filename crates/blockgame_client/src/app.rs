@@ -348,6 +348,10 @@ pub struct AppState {
     pub player_held_items_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub player_held_items_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub preview_character_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub viewmodel_arm_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub viewmodel_item_opaque_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub viewmodel_item_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub viewmodel_item_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub character_pipeline: blockgame_render::CharacterPipeline,
     // Multiplayer & 3D Player Model State
     pub mp_client: Option<blockgame_core::net::MultiplayerClient>,
@@ -1871,6 +1875,18 @@ impl ApplicationHandler for BlockGameApp {
             ),
             preview_character_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Character Preview Mesh",
+            ),
+            viewmodel_arm_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+                "Dynamic Viewmodel Arm Mesh",
+            ),
+            viewmodel_item_opaque_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+                "Dynamic Viewmodel Item Opaque Mesh",
+            ),
+            viewmodel_item_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+                "Dynamic Viewmodel Item Cutout Mesh",
+            ),
+            viewmodel_item_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+                "Dynamic Viewmodel Item Translucent Mesh",
             ),
             character_pipeline,
             mp_client: None,
@@ -10084,6 +10100,86 @@ impl BlockGameApp {
                     state.preview_character_dynamic_mesh.clear();
                 }
 
+                // Upload dedicated 3D First-Person Viewmodel meshes & camera uniform (suppressed in F5, death, and menus)
+                if should_render_client_viewmodel(
+                    &state.screen,
+                    state.inventory_open,
+                    state.skills_open,
+                    state.achievements_open,
+                    state.third_person,
+                    state.player_stats.is_dead,
+                ) {
+                    let aspect = state.surface_config.width as f32
+                        / state.surface_config.height.max(1) as f32;
+                    let vm_cam = blockgame_render::build_viewmodel_camera_uniform(
+                        aspect,
+                        &state.camera,
+                        &state.camera_uniform,
+                    );
+                    state.pipeline.update_viewmodel_camera(&state.queue, &vm_cam);
+
+                    let eye_pos = state.player.eye_position()
+                        - if (state.shift_down || state.controller_sneaking) && !state.player.flying
+                        {
+                            Vec3::new(0.0, 0.18, 0.0)
+                        } else {
+                            Vec3::ZERO
+                        };
+                    let eye_light = state.world_manager.sample_light_at(eye_pos);
+                    let held_slot = state.inventory.get(state.active_hotbar_slot);
+                    let anim_xform = glam::Mat4::IDENTITY;
+
+                    if held_slot.is_empty()
+                        || state.item_model_cache.get(held_slot.item_id).is_none()
+                    {
+                        let arm_mesh = blockgame_render::build_first_person_arm_mesh(
+                            &state.character_profile.active_appearance,
+                            eye_light,
+                            anim_xform,
+                        );
+                        state.viewmodel_arm_dynamic_mesh.update(
+                            &state.device,
+                            &state.queue,
+                            &arm_mesh.vertices,
+                            &arm_mesh.indices,
+                        );
+                        state.viewmodel_item_opaque_dynamic_mesh.clear();
+                        state.viewmodel_item_cutout_dynamic_mesh.clear();
+                        state.viewmodel_item_translucent_dynamic_mesh.clear();
+                    } else {
+                        let item_mesh = blockgame_render::build_first_person_item_mesh(
+                            held_slot.item_id,
+                            &state.item_model_cache,
+                            eye_light,
+                            anim_xform,
+                        );
+                        state.viewmodel_arm_dynamic_mesh.clear();
+                        state.viewmodel_item_opaque_dynamic_mesh.update(
+                            &state.device,
+                            &state.queue,
+                            &item_mesh.vertices,
+                            &item_mesh.indices,
+                        );
+                        state.viewmodel_item_cutout_dynamic_mesh.update(
+                            &state.device,
+                            &state.queue,
+                            &item_mesh.cutout_vertices,
+                            &item_mesh.cutout_indices,
+                        );
+                        state.viewmodel_item_translucent_dynamic_mesh.update(
+                            &state.device,
+                            &state.queue,
+                            &item_mesh.water_vertices,
+                            &item_mesh.water_indices,
+                        );
+                    }
+                } else {
+                    state.viewmodel_arm_dynamic_mesh.clear();
+                    state.viewmodel_item_opaque_dynamic_mesh.clear();
+                    state.viewmodel_item_cutout_dynamic_mesh.clear();
+                    state.viewmodel_item_translucent_dynamic_mesh.clear();
+                }
+
                 // 8. Render frame
                 let output = match state.surface.get_current_texture() {
                     Ok(frame) => frame,
@@ -10291,6 +10387,80 @@ impl BlockGameApp {
                             &[],
                         );
                         state.preview_character_dynamic_mesh.draw(&mut preview_pass);
+                    }
+                }
+
+                // Dedicated Depth-Cleared First-Person Viewmodel Pass (post-world, pre-HUD)
+                if state.viewmodel_arm_dynamic_mesh.index_count > 0
+                    || state.viewmodel_item_opaque_dynamic_mesh.index_count > 0
+                    || state.viewmodel_item_cutout_dynamic_mesh.index_count > 0
+                    || state.viewmodel_item_translucent_dynamic_mesh.index_count > 0
+                {
+                    let mut vm_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("First-Person Viewmodel Pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &state.depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+
+                    if state.viewmodel_arm_dynamic_mesh.index_count > 0 {
+                        vm_pass.set_pipeline(&state.character_pipeline.render_pipeline);
+                        vm_pass.set_bind_group(
+                            0,
+                            &state.pipeline.viewmodel_camera_bind_group,
+                            &[],
+                        );
+                        state.viewmodel_arm_dynamic_mesh.draw(&mut vm_pass);
+                    }
+
+                    if state.viewmodel_item_opaque_dynamic_mesh.index_count > 0 {
+                        vm_pass.set_pipeline(&state.pipeline.render_pipeline);
+                        vm_pass.set_bind_group(
+                            0,
+                            &state.pipeline.viewmodel_camera_bind_group,
+                            &[],
+                        );
+                        vm_pass.set_bind_group(1, &state.pipeline.texture_bind_group, &[]);
+                        state.viewmodel_item_opaque_dynamic_mesh.draw(&mut vm_pass);
+                    }
+
+                    if state.viewmodel_item_cutout_dynamic_mesh.index_count > 0 {
+                        vm_pass.set_pipeline(&state.pipeline.cutout_pipeline);
+                        vm_pass.set_bind_group(
+                            0,
+                            &state.pipeline.viewmodel_camera_bind_group,
+                            &[],
+                        );
+                        vm_pass.set_bind_group(1, &state.pipeline.texture_bind_group, &[]);
+                        state.viewmodel_item_cutout_dynamic_mesh.draw(&mut vm_pass);
+                    }
+
+                    if state.viewmodel_item_translucent_dynamic_mesh.index_count > 0 {
+                        vm_pass.set_pipeline(&state.pipeline.water_pipeline);
+                        vm_pass.set_bind_group(
+                            0,
+                            &state.pipeline.viewmodel_camera_bind_group,
+                            &[],
+                        );
+                        vm_pass.set_bind_group(1, &state.pipeline.texture_bind_group, &[]);
+                        state
+                            .viewmodel_item_translucent_dynamic_mesh
+                            .draw(&mut vm_pass);
                     }
                 }
 
@@ -13195,6 +13365,21 @@ fn handle_cooking_pot_click(state: &mut AppState, is_right_click: bool) {
     }
 }
 
+fn should_render_client_viewmodel(
+    screen: &AppScreen,
+    inventory_open: bool,
+    skills_open: bool,
+    achievements_open: bool,
+    third_person: bool,
+    is_dead: bool,
+) -> bool {
+    let in_gameplay_hud = matches!(screen, AppScreen::InGame)
+        && !inventory_open
+        && !skills_open
+        && !achievements_open;
+    blockgame_render::should_render_viewmodel(in_gameplay_hud, third_person, is_dead)
+}
+
 #[cfg(test)]
 mod drop_item_tests {
     use super::*;
@@ -13255,5 +13440,71 @@ mod drop_item_tests {
         assert!(!open_external_url("javascript:alert(1)"));
         assert!(!open_external_url("ftp://example.com"));
         assert!(!open_external_url(""));
+    }
+
+    #[test]
+    fn test_should_render_client_viewmodel_suppresses_f5_death_and_menus() {
+        assert!(should_render_client_viewmodel(
+            &AppScreen::InGame,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_render_client_viewmodel(
+            &AppScreen::InGame,
+            false,
+            false,
+            false,
+            true, // F5 third-person
+            false,
+        ));
+        assert!(!should_render_client_viewmodel(
+            &AppScreen::InGame,
+            false,
+            false,
+            false,
+            false,
+            true, // Player dead
+        ));
+        assert!(!should_render_client_viewmodel(
+            &AppScreen::InGame,
+            true, // Inventory/chest/shop open
+            false,
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_render_client_viewmodel(
+            &AppScreen::InGame,
+            false,
+            true, // Skills screen open
+            false,
+            false,
+            false,
+        ));
+        assert!(!should_render_client_viewmodel(
+            &AppScreen::InGame,
+            false,
+            false,
+            true, // Achievements screen open
+            false,
+            false,
+        ));
+        for menu in [
+            AppScreen::Title,
+            AppScreen::Paused { status_message: None },
+            AppScreen::WorldSelect { selected_index: None },
+            AppScreen::Settings { return_to_pause: false },
+            AppScreen::Guide { page: 0 },
+            AppScreen::Achievements { return_to_pause: true },
+        ] {
+            assert!(
+                !should_render_client_viewmodel(&menu, false, false, false, false, false),
+                "Viewmodel must be suppressed on {:?}",
+                menu
+            );
+        }
     }
 }
