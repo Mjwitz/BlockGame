@@ -66,20 +66,23 @@ fn shade_voxel(in: VertexOutput, tex_color: vec4<f32>) -> vec4<f32> {
     // Multiply by vertex ambient occlusion factor
     let final_light = combined_light * in.ao;
 
-    // 5. Distance atmospheric fog matching dynamic sky/underwater color
-    let dist = length(camera.camera_pos.xyz - in.world_pos);
-    var fog_start = 80.0;
-    var fog_end = 175.0;
-    if (camera.sky_color.a > 1.5) {
-        // Submerged underwater fog: tight visibility with deep ocean scatter
-        fog_start = 1.0;
-        fog_end = 22.0;
-    }
-    let fog_factor = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
-    let sky_fog_color = camera.sky_color.rgb;
-
     let lit_rgb = tex_color.rgb * final_light;
-    let final_rgb = mix(lit_rgb, sky_fog_color, fog_factor);
+
+    // 5. Distance atmospheric fog matching dynamic sky/underwater color (disabled when fog density <= 0.01)
+    var final_rgb = lit_rgb;
+    if (camera.sky_color.a > 0.01) {
+        let dist = length(camera.camera_pos.xyz - in.world_pos);
+        var fog_start = 80.0;
+        var fog_end = 175.0;
+        if (camera.sky_color.a > 1.5) {
+            // Submerged underwater fog: tight visibility with deep ocean scatter
+            fog_start = 1.0;
+            fog_end = 22.0;
+        }
+        let fog_factor = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0);
+        let sky_fog_color = camera.sky_color.rgb;
+        final_rgb = mix(lit_rgb, sky_fog_color, fog_factor);
+    }
 
     return vec4<f32>(final_rgb, tex_color.a);
 }

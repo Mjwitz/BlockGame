@@ -9,6 +9,7 @@ pub mod item_model;
 pub mod mesh;
 pub mod pipeline;
 pub mod ui;
+pub mod viewmodel;
 pub mod wireframe;
 
 pub use atlas::TextureAtlas;
@@ -45,6 +46,10 @@ pub use ui::{
 pub use wireframe::{
     build_claim_border_vertices, claim_border_color, claim_transition_notice, ClaimBorderPipeline,
     ColoredLineVertex, LineVertex, WireframePipeline,
+};
+pub use viewmodel::{
+    build_first_person_arm_mesh, build_first_person_item_mesh, build_viewmodel_camera_uniform,
+    should_render_viewmodel, VIEWMODEL_FOVY_DEG, VIEWMODEL_ZFAR, VIEWMODEL_ZNEAR,
 };
 
 pub fn version() -> &'static str {
