@@ -1,5 +1,5 @@
 use blockgame_core::{
-    character::{CharacterAppearance, ShirtStyle},
+    character::CharacterAppearance,
     fishing::FishingRodKind,
     item::ItemId,
 };
@@ -7,7 +7,9 @@ use glam::{Mat4, Vec3};
 
 use crate::{
     camera::{Camera, CameraUniform},
-    character_mesh::{frame_dimensions, CharacterMesh},
+    character_mesh::{
+        append_stylized_arm_geometry, frame_dimensions, stylized_arm_colors, CharacterMesh,
+    },
     item_model::ItemModelCache,
     mesh::ChunkMesh,
 };
@@ -300,20 +302,7 @@ pub fn build_first_person_arm_mesh(
     let app = appearance.sanitized();
     let dims = frame_dimensions(app.body_frame);
     let clamped_light = [light[0].clamp(0.0, 1.0), light[1].clamp(0.0, 1.0)];
-
-    let skin = app.skin_tone.to_f32_array();
-    let shirt_p = app.shirt_primary.to_f32_array();
-    let shirt_p_dark = app.shirt_primary.scale(0.84).to_f32_array();
-    let shirt_a = app.shirt_accent.to_f32_array();
-
-    let (upper_arm_color, forearm_color, has_cuff) = match app.shirt_style {
-        ShirtStyle::TShirt => (shirt_p, skin, false),
-        ShirtStyle::LongSleeve | ShirtStyle::Hoodie | ShirtStyle::Jacket => {
-            (shirt_p, shirt_p, true)
-        }
-        ShirtStyle::Tunic => (shirt_p, shirt_p_dark, true),
-        ShirtStyle::Vest => (skin, skin, false),
-    };
+    let arm_colors = stylized_arm_colors(&app, false);
 
     let elbow_xform = anim_xform
         * Mat4::from_translation(Vec3::new(0.42, -0.29, -0.60))
@@ -327,69 +316,14 @@ pub fn build_first_person_arm_mesh(
         * Mat4::from_translation(Vec3::new(0.0, 0.28, 0.0));
 
     let mut mesh = CharacterMesh::new();
-
-    // Upper arm (sleeve on shirt styles other than Vest)
-    mesh.add_tapered_prism(
+    append_stylized_arm_geometry(
+        &mut mesh,
         shoulder_xform,
-        0.0,
-        0.0,
-        -0.28,
-        0.02,
-        dims.arm_half * 0.90,
-        dims.arm_half * 0.90,
-        dims.arm_half,
-        dims.arm_half,
-        upper_arm_color,
-        clamped_light,
-    );
-
-    // Forearm
-    mesh.add_tapered_prism(
         elbow_xform,
-        0.0,
-        0.0,
-        -0.22,
-        0.02,
-        dims.arm_half * 0.78,
-        dims.arm_half * 0.78,
-        dims.arm_half * 0.88,
-        dims.arm_half * 0.88,
-        forearm_color,
+        dims.arm_half,
+        arm_colors,
         clamped_light,
     );
-
-    // Sleeve cuff accent band
-    if has_cuff {
-        mesh.add_tapered_prism(
-            elbow_xform,
-            0.0,
-            0.0,
-            -0.225,
-            -0.185,
-            dims.arm_half * 0.84,
-            dims.arm_half * 0.84,
-            dims.arm_half * 0.86,
-            dims.arm_half * 0.86,
-            shirt_a,
-            clamped_light,
-        );
-    }
-
-    // Stylized low-poly hand
-    mesh.add_tapered_prism(
-        elbow_xform,
-        0.0,
-        0.008,
-        -0.31,
-        -0.215,
-        dims.arm_half * 0.68,
-        dims.arm_half * 0.64,
-        dims.arm_half * 0.76,
-        dims.arm_half * 0.74,
-        skin,
-        clamped_light,
-    );
-
     mesh
 }
 
@@ -418,7 +352,7 @@ mod tests {
     use crate::atlas::TextureAtlas;
     use blockgame_core::{
         block::BlockRegistry,
-        character::{BodyFrame, RgbColor},
+        character::{BodyFrame, RgbColor, ShirtStyle},
         item::ItemRegistry,
     };
     use glam::Vec4;

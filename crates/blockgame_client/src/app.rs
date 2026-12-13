@@ -334,9 +334,7 @@ pub struct AppState {
     pub ui_mesh: UiMesh,
     pub ui_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub item_model_cache: blockgame_render::ItemModelCache,
-    pub item_drop_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
-    pub item_drop_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
-    pub item_drop_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub item_drop_meshes: blockgame_render::MultiPassDynamicMesh,
     pub animal_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub monster_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub arrow_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
@@ -344,14 +342,10 @@ pub struct AppState {
     pub falling_block_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub wind_turbine_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub player_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
-    pub player_held_items_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
-    pub player_held_items_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
-    pub player_held_items_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub player_held_items_meshes: blockgame_render::MultiPassDynamicMesh,
     pub preview_character_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
     pub viewmodel_arm_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
-    pub viewmodel_item_opaque_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
-    pub viewmodel_item_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
-    pub viewmodel_item_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers,
+    pub viewmodel_item_meshes: blockgame_render::MultiPassDynamicMesh,
     pub viewmodel_anim: blockgame_render::ViewmodelAnimState,
     pub character_pipeline: blockgame_render::CharacterPipeline,
     // Multiplayer & 3D Player Model State
@@ -1858,13 +1852,9 @@ impl ApplicationHandler for BlockGameApp {
             ui_mesh: UiMesh::new(),
             ui_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new("Dynamic UI Mesh"),
             item_model_cache,
-            item_drop_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+            item_drop_meshes: blockgame_render::MultiPassDynamicMesh::new(
                 "Dynamic Item Drop Mesh",
-            ),
-            item_drop_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Item Drop Cutout Mesh",
-            ),
-            item_drop_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Item Drop Translucent Mesh",
             ),
             animal_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new("Dynamic Animal Mesh"),
@@ -1882,13 +1872,9 @@ impl ApplicationHandler for BlockGameApp {
             player_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Player Model Mesh",
             ),
-            player_held_items_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+            player_held_items_meshes: blockgame_render::MultiPassDynamicMesh::new(
                 "Dynamic Player Held Items Mesh",
-            ),
-            player_held_items_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Player Held Items Cutout Mesh",
-            ),
-            player_held_items_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Player Held Items Translucent Mesh",
             ),
             preview_character_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
@@ -1897,13 +1883,9 @@ impl ApplicationHandler for BlockGameApp {
             viewmodel_arm_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Viewmodel Arm Mesh",
             ),
-            viewmodel_item_opaque_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
+            viewmodel_item_meshes: blockgame_render::MultiPassDynamicMesh::new(
                 "Dynamic Viewmodel Item Opaque Mesh",
-            ),
-            viewmodel_item_cutout_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Viewmodel Item Cutout Mesh",
-            ),
-            viewmodel_item_translucent_dynamic_mesh: blockgame_render::DynamicMeshBuffers::new(
                 "Dynamic Viewmodel Item Translucent Mesh",
             ),
             viewmodel_anim: blockgame_render::ViewmodelAnimState::new(0, initial_held_item),
@@ -5566,6 +5548,7 @@ impl BlockGameApp {
                                             &state.pipeline,
                                         );
                                         if placed {
+                                            state.punch_timer = 0.20;
                                             if let Some(client) = &mut state.mp_client {
                                                 let actual_block = state
                                                     .world_manager
@@ -7311,17 +7294,20 @@ impl BlockGameApp {
                     }
 
                     // Update walking distance & movement exhaustion (advances ONLY when moving)
-                    let is_moving = (state.moving_forward
-                        || state.moving_backward
-                        || state.moving_left
-                        || state.moving_right)
-                        && (state.player.on_ground || state.player.flying || is_in_water);
+                    let is_sprinting = state.sprinting || state.controller_sprinting;
+                    let is_moving = has_horizontal_move_input(
+                        state.moving_forward,
+                        state.moving_backward,
+                        state.moving_left,
+                        state.moving_right,
+                        state.controller_move_axes,
+                    ) && (state.player.on_ground || state.player.flying || is_in_water);
                     let horiz_speed = (state.player.velocity.x * state.player.velocity.x
                         + state.player.velocity.z * state.player.velocity.z)
                         .sqrt();
                     if is_moving && horiz_speed > 0.1 && !state.player_stats.is_dead {
-                        state.walk_distance += dt * (if state.sprinting { 8.5 } else { 5.5 });
-                        if (state.sprinting || is_in_water) && !state.player.flying {
+                        state.walk_distance += dt * (if is_sprinting { 8.5 } else { 5.5 });
+                        if (is_sprinting || is_in_water) && !state.player.flying {
                             state.agility_xp_timer += dt;
                             if state.agility_xp_timer >= 0.8 {
                                 state.agility_xp_timer -= 0.8;
@@ -7332,15 +7318,15 @@ impl BlockGameApp {
                             if state.player.on_ground {
                                 state
                                     .player_stats
-                                    .add_exhaustion(dt * if state.sprinting { 0.1 } else { 0.02 });
+                                    .add_exhaustion(dt * if is_sprinting { 0.1 } else { 0.02 });
                             }
 
                             // Dynamic footstep / water swimming audio based on surface and stride interval
-                            let stride_dist = if state.sprinting { 2.4 } else { 1.6 };
+                            let stride_dist = if is_sprinting { 2.4 } else { 1.6 };
                             if state.walk_distance - state.last_footstep_dist >= stride_dist {
                                 state.last_footstep_dist = state.walk_distance;
                                 if is_in_water {
-                                    let swim_vol = if state.sprinting { 0.95 } else { 0.70 };
+                                    let swim_vol = if is_sprinting { 0.95 } else { 0.70 };
                                     state.audio.play_water_swim(swim_vol);
                                 } else {
                                     let foot_block_pos = IVec3::new(
@@ -7354,7 +7340,7 @@ impl BlockGameApp {
                                     };
                                     let material =
                                         crate::audio::SoundMaterial::from_block(ground_block);
-                                    let volume_scale = if state.sprinting { 1.0 } else { 0.75 };
+                                    let volume_scale = if is_sprinting { 1.0 } else { 0.75 };
                                     state.audio.play_footstep(material, volume_scale);
                                 }
                             }
@@ -8764,25 +8750,18 @@ impl BlockGameApp {
                     // 5c. Step first-person viewmodel animation state
                     let vm_horiz_speed_sq = state.player.velocity.x * state.player.velocity.x
                         + state.player.velocity.z * state.player.velocity.z;
-                    let vm_is_moving_on_ground = (state.moving_forward
-                        || state.moving_backward
-                        || state.moving_left
-                        || state.moving_right)
-                        && state.player.on_ground
+                    let vm_is_moving_on_ground = has_horizontal_move_input(
+                        state.moving_forward,
+                        state.moving_backward,
+                        state.moving_left,
+                        state.moving_right,
+                        state.controller_move_axes,
+                    ) && state.player.on_ground
                         && !state.player.flying
                         && !state.player_stats.is_dead
                         && vm_horiz_speed_sq > 0.01;
-                    let vm_anim_input = build_client_viewmodel_anim_input(
-                        dt,
-                        state.active_hotbar_slot,
-                        state.inventory.get(state.active_hotbar_slot).item_id,
-                        state.walk_distance,
-                        vm_is_moving_on_ground,
-                        state.settings.view_bobbing,
-                        state.punch_timer,
-                        state.eating.as_ref(),
-                        &state.fishing_state,
-                    );
+                    let vm_anim_input =
+                        build_client_viewmodel_anim_input(state, dt, vm_is_moving_on_ground);
                     state.viewmodel_anim.update(&vm_anim_input);
 
                     // 6. Update chunk streaming around player
@@ -9156,11 +9135,6 @@ impl BlockGameApp {
                             state.fps_timer = Instant::now();
                         }
 
-                        let bob_dist = if state.settings.view_bobbing {
-                            state.walk_distance
-                        } else {
-                            0.0
-                        };
                         UiBuilder::build_hud_with_appearance(
                             &mut state.ui_mesh,
                             screen_w,
@@ -9168,7 +9142,7 @@ impl BlockGameApp {
                             &state.inventory,
                             state.active_hotbar_slot,
                             &state.item_registry,
-                            bob_dist,
+                            0.0,
                             punch_time,
                             &state.player_stats,
                             state.armor.total_defense(&state.item_registry),
@@ -9838,28 +9812,13 @@ impl BlockGameApp {
                         &state.item_model_cache,
                         |pos| state.world_manager.sample_light_at(pos),
                     );
-                    state.item_drop_dynamic_mesh.update(
+                    state.item_drop_meshes.update_from_chunk_mesh(
                         &state.device,
                         &state.queue,
-                        &drops_mesh.vertices,
-                        &drops_mesh.indices,
-                    );
-                    state.item_drop_cutout_dynamic_mesh.update(
-                        &state.device,
-                        &state.queue,
-                        &drops_mesh.cutout_vertices,
-                        &drops_mesh.cutout_indices,
-                    );
-                    state.item_drop_translucent_dynamic_mesh.update(
-                        &state.device,
-                        &state.queue,
-                        &drops_mesh.water_vertices,
-                        &drops_mesh.water_indices,
+                        &drops_mesh,
                     );
                 } else {
-                    state.item_drop_dynamic_mesh.clear();
-                    state.item_drop_cutout_dynamic_mesh.clear();
-                    state.item_drop_translucent_dynamic_mesh.clear();
+                    state.item_drop_meshes.clear();
                 }
 
                 // Upload dynamic 3D Animals mesh
@@ -10066,29 +10025,14 @@ impl BlockGameApp {
                             state.total_time,
                             |pos| state.world_manager.sample_light_at(pos),
                         );
-                    state.player_held_items_dynamic_mesh.update(
+                    state.player_held_items_meshes.update_from_chunk_mesh(
                         &state.device,
                         &state.queue,
-                        &held_items_mesh.vertices,
-                        &held_items_mesh.indices,
-                    );
-                    state.player_held_items_cutout_dynamic_mesh.update(
-                        &state.device,
-                        &state.queue,
-                        &held_items_mesh.cutout_vertices,
-                        &held_items_mesh.cutout_indices,
-                    );
-                    state.player_held_items_translucent_dynamic_mesh.update(
-                        &state.device,
-                        &state.queue,
-                        &held_items_mesh.water_vertices,
-                        &held_items_mesh.water_indices,
+                        &held_items_mesh,
                     );
                 } else {
                     state.player_dynamic_mesh.clear();
-                    state.player_held_items_dynamic_mesh.clear();
-                    state.player_held_items_cutout_dynamic_mesh.clear();
-                    state.player_held_items_translucent_dynamic_mesh.clear();
+                    state.player_held_items_meshes.clear();
                 }
 
                 // Upload live 3D Character Creator turntable preview mesh when on CharacterCreator screen
@@ -10146,9 +10090,7 @@ impl BlockGameApp {
                 // Upload dedicated 3D First-Person Viewmodel meshes & camera uniform (suppressed in F5, death, and menus)
                 if should_render_client_viewmodel(
                     &state.screen,
-                    state.inventory_open,
-                    state.skills_open,
-                    state.achievements_open,
+                    InGameModalFlags::from_state(state),
                     state.third_person,
                     state.player_stats.is_dead,
                 ) {
@@ -10186,9 +10128,7 @@ impl BlockGameApp {
                             &arm_mesh.vertices,
                             &arm_mesh.indices,
                         );
-                        state.viewmodel_item_opaque_dynamic_mesh.clear();
-                        state.viewmodel_item_cutout_dynamic_mesh.clear();
-                        state.viewmodel_item_translucent_dynamic_mesh.clear();
+                        state.viewmodel_item_meshes.clear();
                     } else {
                         let item_mesh = blockgame_render::build_first_person_item_mesh(
                             displayed_item,
@@ -10197,30 +10137,15 @@ impl BlockGameApp {
                             anim_xform,
                         );
                         state.viewmodel_arm_dynamic_mesh.clear();
-                        state.viewmodel_item_opaque_dynamic_mesh.update(
+                        state.viewmodel_item_meshes.update_from_chunk_mesh(
                             &state.device,
                             &state.queue,
-                            &item_mesh.vertices,
-                            &item_mesh.indices,
-                        );
-                        state.viewmodel_item_cutout_dynamic_mesh.update(
-                            &state.device,
-                            &state.queue,
-                            &item_mesh.cutout_vertices,
-                            &item_mesh.cutout_indices,
-                        );
-                        state.viewmodel_item_translucent_dynamic_mesh.update(
-                            &state.device,
-                            &state.queue,
-                            &item_mesh.water_vertices,
-                            &item_mesh.water_indices,
+                            &item_mesh,
                         );
                     }
                 } else {
                     state.viewmodel_arm_dynamic_mesh.clear();
-                    state.viewmodel_item_opaque_dynamic_mesh.clear();
-                    state.viewmodel_item_cutout_dynamic_mesh.clear();
-                    state.viewmodel_item_translucent_dynamic_mesh.clear();
+                    state.viewmodel_item_meshes.clear();
                 }
 
                 // 8. Render frame
@@ -10330,8 +10255,8 @@ impl BlockGameApp {
                     state.arrow_dynamic_mesh.draw(&mut render_pass);
                     state.falling_block_dynamic_mesh.draw(&mut render_pass);
                     state.wind_turbine_dynamic_mesh.draw(&mut render_pass);
-                    state.item_drop_dynamic_mesh.draw(&mut render_pass);
-                    state.player_held_items_dynamic_mesh.draw(&mut render_pass);
+                    state.item_drop_meshes.draw_opaque(&mut render_pass);
+                    state.player_held_items_meshes.draw_opaque(&mut render_pass);
 
                     // Render alpha-cutout terrain (leaves, glass, flowers, tall grass, crops) and cutout item meshes
                     render_pass.set_pipeline(&state.pipeline.cutout_pipeline);
@@ -10346,8 +10271,8 @@ impl BlockGameApp {
                         );
 
                     // Render cutout 3D item drops & held items
-                    state.item_drop_cutout_dynamic_mesh.draw(&mut render_pass);
-                    state.player_held_items_cutout_dynamic_mesh.draw(&mut render_pass);
+                    state.item_drop_meshes.draw_cutout(&mut render_pass);
+                    state.player_held_items_meshes.draw_cutout(&mut render_pass);
 
                     // Render 3D stylized low-poly player characters (dedicated vertex-colored pass)
                     if state.player_dynamic_mesh.index_count > 0 {
@@ -10391,8 +10316,10 @@ impl BlockGameApp {
                             Some(&frustum),
                             Some(state.camera.position),
                         );
-                    state.item_drop_translucent_dynamic_mesh.draw(&mut render_pass);
-                    state.player_held_items_translucent_dynamic_mesh.draw(&mut render_pass);
+                    state.item_drop_meshes.draw_translucent(&mut render_pass);
+                    state
+                        .player_held_items_meshes
+                        .draw_translucent(&mut render_pass);
                 }
 
                 // Live 3D Character Creator Turntable Preview Pass (sub-viewport on left side)
@@ -10435,9 +10362,7 @@ impl BlockGameApp {
 
                 // Dedicated Depth-Cleared First-Person Viewmodel Pass (post-world, pre-HUD)
                 if state.viewmodel_arm_dynamic_mesh.index_count > 0
-                    || state.viewmodel_item_opaque_dynamic_mesh.index_count > 0
-                    || state.viewmodel_item_cutout_dynamic_mesh.index_count > 0
-                    || state.viewmodel_item_translucent_dynamic_mesh.index_count > 0
+                    || !state.viewmodel_item_meshes.is_empty()
                 {
                     let mut vm_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("First-Person Viewmodel Pass"),
@@ -10471,7 +10396,7 @@ impl BlockGameApp {
                         state.viewmodel_arm_dynamic_mesh.draw(&mut vm_pass);
                     }
 
-                    if state.viewmodel_item_opaque_dynamic_mesh.index_count > 0 {
+                    if state.viewmodel_item_meshes.opaque.index_count > 0 {
                         vm_pass.set_pipeline(&state.pipeline.render_pipeline);
                         vm_pass.set_bind_group(
                             0,
@@ -10479,10 +10404,10 @@ impl BlockGameApp {
                             &[],
                         );
                         vm_pass.set_bind_group(1, &state.pipeline.texture_bind_group, &[]);
-                        state.viewmodel_item_opaque_dynamic_mesh.draw(&mut vm_pass);
+                        state.viewmodel_item_meshes.draw_opaque(&mut vm_pass);
                     }
 
-                    if state.viewmodel_item_cutout_dynamic_mesh.index_count > 0 {
+                    if state.viewmodel_item_meshes.cutout.index_count > 0 {
                         vm_pass.set_pipeline(&state.pipeline.cutout_pipeline);
                         vm_pass.set_bind_group(
                             0,
@@ -10490,10 +10415,10 @@ impl BlockGameApp {
                             &[],
                         );
                         vm_pass.set_bind_group(1, &state.pipeline.texture_bind_group, &[]);
-                        state.viewmodel_item_cutout_dynamic_mesh.draw(&mut vm_pass);
+                        state.viewmodel_item_meshes.draw_cutout(&mut vm_pass);
                     }
 
-                    if state.viewmodel_item_translucent_dynamic_mesh.index_count > 0 {
+                    if state.viewmodel_item_meshes.translucent.index_count > 0 {
                         vm_pass.set_pipeline(&state.pipeline.water_pipeline);
                         vm_pass.set_bind_group(
                             0,
@@ -10501,9 +10426,7 @@ impl BlockGameApp {
                             &[],
                         );
                         vm_pass.set_bind_group(1, &state.pipeline.texture_bind_group, &[]);
-                        state
-                            .viewmodel_item_translucent_dynamic_mesh
-                            .draw(&mut vm_pass);
+                        state.viewmodel_item_meshes.draw_translucent(&mut vm_pass);
                     }
                 }
 
@@ -13408,57 +13331,129 @@ fn handle_cooking_pot_click(state: &mut AppState, is_right_click: bool) {
     }
 }
 
-fn should_render_client_viewmodel(
-    screen: &AppScreen,
+const CONTROLLER_MOVE_BOB_DEADZONE: f32 = 0.05;
+
+fn has_horizontal_move_input(
+    moving_forward: bool,
+    moving_backward: bool,
+    moving_left: bool,
+    moving_right: bool,
+    controller_move_axes: [f32; 2],
+) -> bool {
+    let keyboard_moving = moving_forward || moving_backward || moving_left || moving_right;
+    let controller_moving = controller_move_axes[0].is_finite()
+        && controller_move_axes[1].is_finite()
+        && (controller_move_axes[0] * controller_move_axes[0]
+            + controller_move_axes[1] * controller_move_axes[1])
+            > CONTROLLER_MOVE_BOB_DEADZONE * CONTROLLER_MOVE_BOB_DEADZONE;
+    keyboard_moving || controller_moving
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct InGameModalFlags {
     inventory_open: bool,
     skills_open: bool,
     achievements_open: bool,
+    quick_menu_open: bool,
+    admin_panel_open: bool,
+    link_modal_open: bool,
+}
+
+impl InGameModalFlags {
+    fn from_state(state: &AppState) -> Self {
+        Self {
+            inventory_open: state.inventory_open,
+            skills_open: state.skills_open,
+            achievements_open: state.achievements_open,
+            quick_menu_open: state.quick_menu_open,
+            admin_panel_open: state.admin_panel_open,
+            link_modal_open: state.pending_chat_link.is_some(),
+        }
+    }
+
+    fn any_open(self) -> bool {
+        self.inventory_open
+            || self.skills_open
+            || self.achievements_open
+            || self.quick_menu_open
+            || self.admin_panel_open
+            || self.link_modal_open
+    }
+}
+
+fn should_render_client_viewmodel(
+    screen: &AppScreen,
+    modals: InGameModalFlags,
     third_person: bool,
     is_dead: bool,
 ) -> bool {
-    let in_gameplay_hud = matches!(screen, AppScreen::InGame)
-        && !inventory_open
-        && !skills_open
-        && !achievements_open;
+    let in_gameplay_hud = matches!(screen, AppScreen::InGame) && !modals.any_open();
     blockgame_render::should_render_viewmodel(in_gameplay_hud, third_person, is_dead)
 }
 
-fn build_client_viewmodel_anim_input(
-    dt: f32,
+#[derive(Debug, Clone, Copy)]
+struct ClientViewmodelState<'a> {
     active_slot: usize,
     held_item: ItemId,
     walk_distance: f32,
-    is_moving_on_ground: bool,
     view_bobbing: bool,
     punch_timer: f32,
-    eating: Option<&EatingState>,
-    fishing_state: &FishingSession,
-) -> blockgame_render::ViewmodelAnimInput {
-    let swing_progress = if punch_timer > 0.0 {
-        (1.0 - (punch_timer / 0.25)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let (eating_progress, eating_time) = match eating {
-        Some(eat) if eat.duration > 0.0 => (
-            Some((eat.timer / eat.duration).clamp(0.0, 1.0)),
-            eat.timer,
-        ),
-        _ => (None, 0.0),
-    };
-    let is_fishing_cast = !matches!(fishing_state, FishingSession::Idle);
-    blockgame_render::ViewmodelAnimInput {
-        dt,
-        active_slot,
-        held_item,
-        walk_distance,
-        is_moving_on_ground,
-        view_bobbing,
-        swing_progress,
-        eating_progress,
-        eating_time,
-        is_fishing_cast,
+    eating: Option<&'a EatingState>,
+    fishing_state: &'a FishingSession,
+}
+
+impl<'a> ClientViewmodelState<'a> {
+    fn from_state(state: &'a AppState) -> Self {
+        Self {
+            active_slot: state.active_hotbar_slot,
+            held_item: state.inventory.get(state.active_hotbar_slot).item_id,
+            walk_distance: state.walk_distance,
+            view_bobbing: state.settings.view_bobbing,
+            punch_timer: state.punch_timer,
+            eating: state.eating.as_ref(),
+            fishing_state: &state.fishing_state,
+        }
     }
+
+    fn into_anim_input(
+        self,
+        dt: f32,
+        is_moving_on_ground: bool,
+    ) -> blockgame_render::ViewmodelAnimInput {
+        let swing_progress = if self.punch_timer > 0.0 {
+            (1.0 - (self.punch_timer / 0.25)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (eating_progress, eating_time) = match self.eating {
+            Some(eat) if eat.duration > 0.0 => (
+                Some((eat.timer / eat.duration).clamp(0.0, 1.0)),
+                eat.timer,
+            ),
+            _ => (None, 0.0),
+        };
+        let is_fishing_cast = !matches!(self.fishing_state, FishingSession::Idle);
+        blockgame_render::ViewmodelAnimInput {
+            dt,
+            active_slot: self.active_slot,
+            held_item: self.held_item,
+            walk_distance: self.walk_distance,
+            is_moving_on_ground,
+            view_bobbing: self.view_bobbing,
+            swing_progress,
+            eating_progress,
+            eating_time,
+            is_fishing_cast,
+        }
+    }
+}
+
+fn build_client_viewmodel_anim_input(
+    state: &AppState,
+    dt: f32,
+    is_moving_on_ground: bool,
+) -> blockgame_render::ViewmodelAnimInput {
+    ClientViewmodelState::from_state(state).into_anim_input(dt, is_moving_on_ground)
 }
 
 #[cfg(test)]
@@ -13525,54 +13520,57 @@ mod drop_item_tests {
 
     #[test]
     fn test_should_render_client_viewmodel_suppresses_f5_death_and_menus() {
+        let no_modals = InGameModalFlags::default();
         assert!(should_render_client_viewmodel(
             &AppScreen::InGame,
-            false,
-            false,
-            false,
+            no_modals,
             false,
             false,
         ));
         assert!(!should_render_client_viewmodel(
             &AppScreen::InGame,
-            false,
-            false,
-            false,
+            no_modals,
             true, // F5 third-person
             false,
         ));
         assert!(!should_render_client_viewmodel(
             &AppScreen::InGame,
-            false,
-            false,
-            false,
+            no_modals,
             false,
             true, // Player dead
         ));
-        assert!(!should_render_client_viewmodel(
-            &AppScreen::InGame,
-            true, // Inventory/chest/shop open
-            false,
-            false,
-            false,
-            false,
-        ));
-        assert!(!should_render_client_viewmodel(
-            &AppScreen::InGame,
-            false,
-            true, // Skills screen open
-            false,
-            false,
-            false,
-        ));
-        assert!(!should_render_client_viewmodel(
-            &AppScreen::InGame,
-            false,
-            false,
-            true, // Achievements screen open
-            false,
-            false,
-        ));
+        for modal in [
+            InGameModalFlags {
+                inventory_open: true,
+                ..Default::default()
+            },
+            InGameModalFlags {
+                skills_open: true,
+                ..Default::default()
+            },
+            InGameModalFlags {
+                achievements_open: true,
+                ..Default::default()
+            },
+            InGameModalFlags {
+                quick_menu_open: true,
+                ..Default::default()
+            },
+            InGameModalFlags {
+                admin_panel_open: true,
+                ..Default::default()
+            },
+            InGameModalFlags {
+                link_modal_open: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                !should_render_client_viewmodel(&AppScreen::InGame, modal, false, false),
+                "Viewmodel must be suppressed when modal {:?} is open",
+                modal
+            );
+        }
         for menu in [
             AppScreen::Title,
             AppScreen::Paused { status_message: None },
@@ -13582,7 +13580,7 @@ mod drop_item_tests {
             AppScreen::Achievements { return_to_pause: true },
         ] {
             assert!(
-                !should_render_client_viewmodel(&menu, false, false, false, false, false),
+                !should_render_client_viewmodel(&menu, no_modals, false, false),
                 "Viewmodel must be suppressed on {:?}",
                 menu
             );
@@ -13590,18 +13588,68 @@ mod drop_item_tests {
     }
 
     #[test]
+    fn test_has_horizontal_move_input_keyboard_and_controller_deadzone() {
+        // Rest state & sub-deadzone stick noise produce false
+        assert!(!has_horizontal_move_input(false, false, false, false, [0.0, 0.0]));
+        assert!(!has_horizontal_move_input(false, false, false, false, [0.04, 0.0]));
+        assert!(!has_horizontal_move_input(false, false, false, false, [0.0, -0.05]));
+        assert!(!has_horizontal_move_input(false, false, false, false, [f32::NAN, 0.5]));
+
+        // Keyboard movement keys
+        assert!(has_horizontal_move_input(true, false, false, false, [0.0, 0.0]));
+        assert!(has_horizontal_move_input(false, true, false, false, [0.0, 0.0]));
+        assert!(has_horizontal_move_input(false, false, true, false, [0.0, 0.0]));
+        assert!(has_horizontal_move_input(false, false, false, true, [0.0, 0.0]));
+
+        // Analog controller movement past deadzone (walk & sprint)
+        assert!(has_horizontal_move_input(false, false, false, false, [0.06, 0.0]));
+        assert!(has_horizontal_move_input(false, false, false, false, [0.0, -0.85]));
+        assert!(has_horizontal_move_input(false, false, false, false, [0.04, 0.04]));
+
+        // Drives ViewmodelAnimState bobbing when view_bobbing=true, zero bob when view_bobbing=false
+        let mut bob_anim = blockgame_render::ViewmodelAnimState::new(0, ItemId::STONE);
+        let mut walk_dist = 0.0_f32;
+        let controller_moving = has_horizontal_move_input(false, false, false, false, [0.0, 0.7]);
+        assert!(controller_moving);
+        for _ in 0..20 {
+            walk_dist += 0.016 * 8.5;
+            bob_anim.update(&blockgame_render::ViewmodelAnimInput {
+                dt: 0.016,
+                active_slot: 0,
+                held_item: ItemId::STONE,
+                walk_distance: walk_dist,
+                is_moving_on_ground: controller_moving,
+                view_bobbing: true,
+                ..Default::default()
+            });
+        }
+        assert_ne!(bob_anim.transform(), glam::Mat4::IDENTITY);
+
+        let mut no_bob_anim = blockgame_render::ViewmodelAnimState::new(0, ItemId::STONE);
+        let disabled_xf = no_bob_anim.update(&blockgame_render::ViewmodelAnimInput {
+            dt: 0.016,
+            active_slot: 0,
+            held_item: ItemId::STONE,
+            walk_distance: walk_dist,
+            is_moving_on_ground: controller_moving,
+            view_bobbing: false,
+            ..Default::default()
+        });
+        assert_eq!(disabled_xf, glam::Mat4::IDENTITY);
+    }
+
+    #[test]
     fn test_client_viewmodel_anim_input_mapping() {
-        let idle_input = build_client_viewmodel_anim_input(
-            0.016,
-            2,
-            ItemId::BOW,
-            4.5,
-            true,
-            false,
-            0.0,
-            None,
-            &FishingSession::Idle,
-        );
+        let idle_input = ClientViewmodelState {
+            active_slot: 2,
+            held_item: ItemId::BOW,
+            walk_distance: 4.5,
+            view_bobbing: false,
+            punch_timer: 0.0,
+            eating: None,
+            fishing_state: &FishingSession::Idle,
+        }
+        .into_anim_input(0.016, true);
         assert_eq!(idle_input.active_slot, 2);
         assert_eq!(idle_input.held_item, ItemId::BOW);
         assert!(!idle_input.view_bobbing);
@@ -13628,20 +13676,32 @@ mod drop_item_tests {
                 &Inventory::new(36),
             ),
         };
-        let active_input = build_client_viewmodel_anim_input(
-            0.016,
-            1,
-            ItemId::APPLE,
-            1.0,
-            false,
-            true,
-            0.125,
-            Some(&eat),
-            &cast,
-        );
+        let active_input = ClientViewmodelState {
+            active_slot: 1,
+            held_item: ItemId::APPLE,
+            walk_distance: 1.0,
+            view_bobbing: true,
+            punch_timer: 0.125,
+            eating: Some(&eat),
+            fishing_state: &cast,
+        }
+        .into_anim_input(0.016, false);
         assert!((active_input.swing_progress - 0.5).abs() < 1e-5);
         assert!((active_input.eating_progress.unwrap() - 0.5).abs() < 1e-5);
         assert!((active_input.eating_time - 0.6).abs() < 1e-5);
         assert!(active_input.is_fishing_cast);
+
+        // Block placement punch_timer=0.20 yields an active swing arc (0.20)
+        let placed_swing_input = ClientViewmodelState {
+            active_slot: 0,
+            held_item: ItemId::COBBLESTONE,
+            walk_distance: 0.0,
+            view_bobbing: true,
+            punch_timer: 0.20,
+            eating: None,
+            fishing_state: &FishingSession::Idle,
+        }
+        .into_anim_input(0.016, false);
+        assert!((placed_swing_input.swing_progress - 0.20).abs() < 1e-5);
     }
 }

@@ -1968,21 +1968,14 @@ pub fn build_item_drops_mesh(
     if item_drops.is_empty() {
         return ChunkMesh::new();
     }
-    let default_cache = crate::item_model::default_item_model_cache();
-    let needs_custom_cache = item_drops.iter().any(|d| {
-        !d.item.is_empty()
-            && default_cache.get(d.item.item_id).is_none()
-            && item_registry.get(d.item.item_id).is_some()
-    });
-    if needs_custom_cache {
-        let atlas = TextureAtlas::generate_default();
-        let block_reg = BlockRegistry::new();
-        let custom_cache =
-            crate::item_model::ItemModelCache::build(&atlas, &block_reg, item_registry);
-        build_item_drops_mesh_from_cache(item_drops, &custom_cache)
-    } else {
-        build_item_drops_mesh_from_cache(item_drops, default_cache)
-    }
+    crate::item_model::with_item_model_cache_for_items(
+        item_drops
+            .iter()
+            .filter(|d| !d.item.is_empty())
+            .map(|d| d.item.item_id),
+        item_registry,
+        |cache| build_item_drops_mesh_from_cache(item_drops, cache),
+    )
 }
 
 #[inline]

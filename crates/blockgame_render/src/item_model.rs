@@ -135,16 +135,41 @@ const fn is_flat_or_cross_placeable(block_id: BlockId) -> bool {
         )
 }
 
-#[inline]
-const fn is_shaped_volumetric_block(block_id: BlockId) -> bool {
-    block_id.0 == BlockId::TORCH.0
-        || block_id.is_stairs()
-        || block_id.0 == BlockId::OAK_FENCE.0
-        || block_id.0 == BlockId::BED.0
-        || block_id.is_solar_panel()
-        || block_id.0 == BlockId::WIND_TURBINE.0
-        || block_id.is_cable()
-        || block_id.0 == BlockId::STORAGE_CABLE.0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShapedBlockKind {
+    Torch,
+    Stairs,
+    OakFence,
+    Bed,
+    SolarPanel,
+    WindTurbine,
+    Cable,
+    StorageCable,
+}
+
+impl ShapedBlockKind {
+    #[inline]
+    const fn from_block(block_id: BlockId) -> Option<Self> {
+        if block_id.0 == BlockId::TORCH.0 {
+            Some(Self::Torch)
+        } else if block_id.is_stairs() {
+            Some(Self::Stairs)
+        } else if block_id.0 == BlockId::OAK_FENCE.0 {
+            Some(Self::OakFence)
+        } else if block_id.0 == BlockId::BED.0 {
+            Some(Self::Bed)
+        } else if block_id.is_solar_panel() {
+            Some(Self::SolarPanel)
+        } else if block_id.0 == BlockId::WIND_TURBINE.0 {
+            Some(Self::WindTurbine)
+        } else if block_id.is_cable() {
+            Some(Self::Cable)
+        } else if block_id.0 == BlockId::STORAGE_CABLE.0 {
+            Some(Self::StorageCable)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn classify_display_preset(def: &ItemDef) -> DisplayPreset {
@@ -196,7 +221,7 @@ pub fn classify_item_model(def: &ItemDef) -> ItemModelKind {
     if let Some(block_id) = def.placeable_block {
         if is_flat_or_cross_placeable(block_id) {
             ItemModelKind::ExtrudedSprite(def.icon_tile as u16)
-        } else if is_shaped_volumetric_block(block_id) {
+        } else if ShapedBlockKind::from_block(block_id).is_some() {
             ItemModelKind::ShapedBlock(block_id)
         } else {
             ItemModelKind::FullBlock(block_id)
@@ -1218,58 +1243,31 @@ fn build_item_model_from_def(
             }
         }
         ItemModelKind::ShapedBlock(block_id) => {
-            if block_id == BlockId::TORCH {
-                let (verts, idxs) = build_torch_geometry(default_light);
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            } else if block_id.is_stairs() {
-                let (verts, idxs) =
-                    build_stairs_geometry(block_registry, block_id, default_light);
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            } else if block_id == BlockId::OAK_FENCE {
-                let (verts, idxs) = build_oak_fence_geometry(block_registry, default_light);
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            } else if block_id == BlockId::BED {
-                let (verts, idxs) = build_bed_geometry(block_registry, default_light);
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            } else if block_id.is_solar_panel() {
-                let (verts, idxs) =
-                    build_solar_panel_geometry(block_registry, block_id, default_light);
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            } else if block_id == BlockId::WIND_TURBINE {
-                let (verts, idxs) = build_wind_turbine_geometry(block_registry, default_light);
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            } else if block_id.is_cable() {
-                let (verts, idxs) = build_cable_geometry(
-                    block_registry,
-                    block_id,
-                    0.14,
-                    0.10,
-                    default_light,
-                );
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            } else if block_id == BlockId::STORAGE_CABLE {
-                let (verts, idxs) = build_cable_geometry(
-                    block_registry,
-                    block_id,
-                    0.13,
-                    0.09,
-                    default_light,
-                );
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            } else {
-                let (verts, idxs) =
-                    build_full_block_geometry(block_registry, block_id, default_light);
-                opaque_vertices = verts;
-                opaque_indices = idxs;
-            }
+            let (verts, idxs) = match ShapedBlockKind::from_block(block_id) {
+                Some(ShapedBlockKind::Torch) => build_torch_geometry(default_light),
+                Some(ShapedBlockKind::Stairs) => {
+                    build_stairs_geometry(block_registry, block_id, default_light)
+                }
+                Some(ShapedBlockKind::OakFence) => {
+                    build_oak_fence_geometry(block_registry, default_light)
+                }
+                Some(ShapedBlockKind::Bed) => build_bed_geometry(block_registry, default_light),
+                Some(ShapedBlockKind::SolarPanel) => {
+                    build_solar_panel_geometry(block_registry, block_id, default_light)
+                }
+                Some(ShapedBlockKind::WindTurbine) => {
+                    build_wind_turbine_geometry(block_registry, default_light)
+                }
+                Some(ShapedBlockKind::Cable) => {
+                    build_cable_geometry(block_registry, block_id, 0.14, 0.10, default_light)
+                }
+                Some(ShapedBlockKind::StorageCable) => {
+                    build_cable_geometry(block_registry, block_id, 0.13, 0.09, default_light)
+                }
+                None => build_full_block_geometry(block_registry, block_id, default_light),
+            };
+            opaque_vertices = verts;
+            opaque_indices = idxs;
         }
     }
 
@@ -1328,13 +1326,38 @@ impl ItemModelCache {
 
 static DEFAULT_ITEM_MODEL_CACHE: std::sync::OnceLock<ItemModelCache> = std::sync::OnceLock::new();
 
-pub(crate) fn default_item_model_cache() -> &'static ItemModelCache {
+fn default_item_model_cache() -> &'static ItemModelCache {
     DEFAULT_ITEM_MODEL_CACHE.get_or_init(|| {
         let atlas = TextureAtlas::generate_default();
         let block_reg = BlockRegistry::new();
         let item_reg = ItemRegistry::new();
         ItemModelCache::build(&atlas, &block_reg, &item_reg)
     })
+}
+
+pub(crate) fn with_item_model_cache_for_items<I, R, F>(
+    item_ids: I,
+    item_registry: &ItemRegistry,
+    build: F,
+) -> R
+where
+    I: IntoIterator<Item = ItemId>,
+    F: FnOnce(&ItemModelCache) -> R,
+{
+    let default_cache = default_item_model_cache();
+    let needs_custom_cache = item_ids.into_iter().any(|id| {
+        id != ItemId::EMPTY
+            && default_cache.get(id).is_none()
+            && item_registry.get(id).is_some()
+    });
+    if needs_custom_cache {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let custom_cache = ItemModelCache::build(&atlas, &block_reg, item_registry);
+        build(&custom_cache)
+    } else {
+        build(default_cache)
+    }
 }
 
 #[cfg(test)]
@@ -2531,5 +2554,47 @@ mod tests {
             arm_max_r
         );
         assert!(model.opaque_vertices.len() >= 72);
+    }
+
+    #[test]
+    fn test_shaped_block_kind_and_custom_cache_fallback() {
+        assert_eq!(ShapedBlockKind::from_block(BlockId::TORCH), Some(ShapedBlockKind::Torch));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::OAK_STAIRS), Some(ShapedBlockKind::Stairs));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::OAK_FENCE), Some(ShapedBlockKind::OakFence));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::BED), Some(ShapedBlockKind::Bed));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::SOLAR_PANEL), Some(ShapedBlockKind::SolarPanel));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::ADVANCED_SOLAR_PANEL), Some(ShapedBlockKind::SolarPanel));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::WIND_TURBINE), Some(ShapedBlockKind::WindTurbine));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::COPPER_CABLE), Some(ShapedBlockKind::Cable));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::STORAGE_CABLE), Some(ShapedBlockKind::StorageCable));
+        assert_eq!(ShapedBlockKind::from_block(BlockId::STONE), None);
+
+        let mut custom_reg = ItemRegistry::new();
+        let custom_id = ItemId(400);
+        custom_reg.register(blockgame_core::item::ItemDef {
+            id: custom_id,
+            name: "blockgame:custom_gem",
+            display_name: "Custom Gem",
+            max_stack: 64,
+            placeable_block: None,
+            durability: None,
+            tool_type: None,
+            tool_tier: None,
+            icon_tile: 260,
+        });
+
+        let used_default = with_item_model_cache_for_items(
+            [ItemId::STONE, ItemId::EMPTY],
+            &custom_reg,
+            |cache| cache.get(custom_id).is_none() && cache.get(ItemId::STONE).is_some(),
+        );
+        assert!(used_default, "Known default items should reuse static default cache");
+
+        let built_custom = with_item_model_cache_for_items(
+            [custom_id],
+            &custom_reg,
+            |cache| cache.get(custom_id).is_some(),
+        );
+        assert!(built_custom, "Unknown item registered in custom ItemRegistry must trigger custom cache build");
     }
 }

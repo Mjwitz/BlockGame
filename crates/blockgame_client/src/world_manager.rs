@@ -37,6 +37,90 @@ fn mesh_chunk_from_world(
     mesh_chunk_from_world_with_options(world, registry, chunk, false)
 }
 
+fn try_fast_all_air_mesh<'a>(
+    chunk: &Chunk,
+    sources: &[(IVec3, u8)],
+    mut get_chunk: impl FnMut(ChunkPos) -> Option<&'a Chunk>,
+) -> Option<ChunkMesh> {
+    if !chunk.is_all_air() || !sources.is_empty() {
+        return None;
+    }
+    let has_blocks_above = ((chunk.pos.0.y + 1).max(0)..VERTICAL_CHUNKS).any(|cy| {
+        get_chunk(ChunkPos::new(chunk.pos.0.x, cy, chunk.pos.0.z))
+            .is_some_and(|c| !c.is_all_air())
+    });
+    if has_blocks_above {
+        return None;
+    }
+    let mut mesh = ChunkMesh::new();
+    mesh.light_data = Some(Box::new([LightValue::new(15, 0).0; CHUNK_VOLUME]));
+    Some(mesh)
+}
+
+fn mesh_chunk_from_lookup<'a>(
+    registry: &BlockRegistry,
+    chunk: &Chunk,
+    sources: &[(IVec3, u8)],
+    fast_leaves: bool,
+    get_chunk: impl Fn(ChunkPos) -> Option<&'a Chunk>,
+) -> ChunkMesh {
+    let pos = chunk.pos;
+    let origin = pos.to_world_origin();
+    let col_chunks: [Option<&'a Chunk>; VERTICAL_CHUNKS as usize] = std::array::from_fn(|cy| {
+        get_chunk(ChunkPos::new(pos.0.x, cy as i32, pos.0.z))
+    });
+    let lookup_chunk = |ncpos: ChunkPos| -> Option<&'a Chunk> {
+        if ncpos.0.x == pos.0.x && ncpos.0.z == pos.0.z {
+            col_chunks[ncpos.0.y as usize]
+        } else {
+            get_chunk(ncpos)
+        }
+    };
+
+    if let Some(fast_mesh) = try_fast_all_air_mesh(chunk, sources, lookup_chunk) {
+        return fast_mesh;
+    }
+
+    let query_column_opt = |lx: i32, ly: i32, lz: i32| -> Option<BlockId> {
+        let wp = origin + IVec3::new(lx, ly, lz);
+        let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
+        if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
+            Some(BlockId::AIR)
+        } else {
+            lookup_chunk(ncpos).map(|c| c.get_unchecked(nlx, nly, nlz))
+        }
+    };
+
+    if chunk.is_all_air() {
+        let light_map = calculate_chunk_lighting_with_sources(
+            chunk,
+            registry,
+            sources,
+            |lx, ly, lz| query_column_opt(lx, ly, lz).unwrap_or(BlockId::AIR),
+        );
+        let mut mesh = ChunkMesh::new();
+        mesh.light_data = Some(light_map.into_raw_data());
+        return mesh;
+    }
+
+    let mesher = ChunkMesher::new(registry).with_fast_leaves(fast_leaves);
+    mesher.mesh_chunk_with_lighting_and_meta_opt(
+        chunk,
+        sources,
+        query_column_opt,
+        |lx, ly, lz| {
+            let wp = origin + IVec3::new(lx, ly, lz);
+            let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
+            if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
+                0
+            } else {
+                lookup_chunk(ncpos)
+                    .map_or(0, |c| c.get_facing_unchecked(nlx, nly, nlz) & 0x0F)
+            }
+        },
+    )
+}
+
 fn mesh_chunk_from_world_with_options(
     world: &World,
     registry: &BlockRegistry,
@@ -45,61 +129,7 @@ fn mesh_chunk_from_world_with_options(
 ) -> ChunkMesh {
     let origin = chunk.pos.to_world_origin();
     let sources = world.get_light_sources_near(origin, 15);
-    let col_chunks: [Option<&Chunk>; VERTICAL_CHUNKS as usize] = std::array::from_fn(|cy| {
-        world.get_chunk(ChunkPos::new(chunk.pos.0.x, cy as i32, chunk.pos.0.z))
-    });
-    let query_column_opt = |lx: i32, ly: i32, lz: i32| -> Option<BlockId> {
-        let wp = origin + IVec3::new(lx, ly, lz);
-        let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
-        if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
-            Some(BlockId::AIR)
-        } else if ncpos.0.x == chunk.pos.0.x && ncpos.0.z == chunk.pos.0.z {
-            col_chunks[ncpos.0.y as usize].map(|c| c.get_unchecked(nlx, nly, nlz))
-        } else {
-            world
-                .get_chunk(ncpos)
-                .map(|c| c.get_unchecked(nlx, nly, nlz))
-        }
-    };
-
-    if chunk.is_all_air() {
-        let has_blocks_above = ((chunk.pos.0.y + 1).max(0)..VERTICAL_CHUNKS)
-            .any(|cy| col_chunks[cy as usize].is_some_and(|c| !c.is_all_air()));
-        let mut mesh = ChunkMesh::new();
-        mesh.light_data = if !has_blocks_above && sources.is_empty() {
-            Some(Box::new([LightValue::new(15, 0).0; CHUNK_VOLUME]))
-        } else {
-            let light_map = calculate_chunk_lighting_with_sources(
-                chunk,
-                registry,
-                &sources,
-                |lx, ly, lz| query_column_opt(lx, ly, lz).unwrap_or(BlockId::AIR),
-            );
-            Some(light_map.into_raw_data())
-        };
-        return mesh;
-    }
-
-    let mesher = ChunkMesher::new(registry).with_fast_leaves(fast_leaves);
-    mesher.mesh_chunk_with_lighting_and_meta_opt(
-        chunk,
-        &sources,
-        query_column_opt,
-        |lx, ly, lz| {
-            let wp = origin + IVec3::new(lx, ly, lz);
-            let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
-            if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
-                0
-            } else if ncpos.0.x == chunk.pos.0.x && ncpos.0.z == chunk.pos.0.z {
-                col_chunks[ncpos.0.y as usize]
-                    .map_or(0, |c| c.get_facing_unchecked(nlx, nly, nlz) & 0x0F)
-            } else {
-                world
-                    .get_chunk(ncpos)
-                    .map_or(0, |c| c.get_facing_unchecked(nlx, nly, nlz) & 0x0F)
-            }
-        },
-    )
+    mesh_chunk_from_lookup(registry, chunk, &sources, fast_leaves, |p| world.get_chunk(p))
 }
 
 /// Meshes a batch of chunks in parallel across all Rayon worker threads without holding
@@ -122,18 +152,9 @@ fn mesh_batch_parallel(
             };
             let origin = pos.to_world_origin();
             let sources = world.get_light_sources_near(origin, 15);
-            if center.is_all_air() {
-                let has_blocks_above = ((pos.0.y + 1).max(0)..VERTICAL_CHUNKS).any(|cy| {
-                    world
-                        .get_chunk(ChunkPos::new(pos.0.x, cy, pos.0.z))
-                        .is_some_and(|c| !c.is_all_air())
-                });
-                if !has_blocks_above && sources.is_empty() {
-                    let mut mesh = ChunkMesh::new();
-                    mesh.light_data = Some(Box::new([LightValue::new(15, 0).0; CHUNK_VOLUME]));
-                    let _ = tx.send((pos, epoch, mesh, Vec::new()));
-                    continue;
-                }
+            if let Some(fast_mesh) = try_fast_all_air_mesh(center, &sources, |p| world.get_chunk(p)) {
+                let _ = tx.send((pos, epoch, fast_mesh, Vec::new()));
+                continue;
             }
             jobs.push((pos, epoch, sources));
 
@@ -159,57 +180,11 @@ fn mesh_batch_parallel(
         let Some(chunk) = snapshot.get(&pos) else {
             return;
         };
-        let origin = pos.to_world_origin();
-        let col_chunks: [Option<&Chunk>; VERTICAL_CHUNKS as usize] = std::array::from_fn(|cy| {
-            snapshot.get(&ChunkPos::new(pos.0.x, cy as i32, pos.0.z))
-        });
-        let query_column_opt = |lx: i32, ly: i32, lz: i32| -> Option<BlockId> {
-            let wp = origin + IVec3::new(lx, ly, lz);
-            let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
-            if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
-                Some(BlockId::AIR)
-            } else if ncpos.0.x == pos.0.x && ncpos.0.z == pos.0.z {
-                col_chunks[ncpos.0.y as usize].map(|c| c.get_unchecked(nlx, nly, nlz))
-            } else {
-                snapshot
-                    .get(&ncpos)
-                    .map(|c| c.get_unchecked(nlx, nly, nlz))
-            }
-        };
-
+        let mesh = mesh_chunk_from_lookup(registry, chunk, &sources, fast_leaves, |p| snapshot.get(&p));
         if chunk.is_all_air() {
-            let light_map = calculate_chunk_lighting_with_sources(
-                chunk,
-                registry,
-                &sources,
-                |lx, ly, lz| query_column_opt(lx, ly, lz).unwrap_or(BlockId::AIR),
-            );
-            let mut mesh = ChunkMesh::new();
-            mesh.light_data = Some(light_map.into_raw_data());
             let _ = tx.send((pos, epoch, mesh, Vec::new()));
             return;
         }
-
-        let mesher = ChunkMesher::new(registry).with_fast_leaves(fast_leaves);
-        let mesh = mesher.mesh_chunk_with_lighting_and_meta_opt(
-            chunk,
-            &sources,
-            query_column_opt,
-            |lx, ly, lz| {
-                let wp = origin + IVec3::new(lx, ly, lz);
-                let (ncpos, nlx, nly, nlz) = world_to_chunk_coords(wp);
-                if ncpos.0.y < 0 || ncpos.0.y >= VERTICAL_CHUNKS {
-                    0
-                } else if ncpos.0.x == pos.0.x && ncpos.0.z == pos.0.z {
-                    col_chunks[ncpos.0.y as usize]
-                        .map_or(0, |c| c.get_facing_unchecked(nlx, nly, nlz) & 0x0F)
-                } else {
-                    snapshot
-                        .get(&ncpos)
-                        .map_or(0, |c| c.get_facing_unchecked(nlx, nly, nlz) & 0x0F)
-                }
-            },
-        );
         let exposed_fluids = blockgame_core::fluid::find_exposed_fluids_in_chunk(
             chunk,
             snapshot.get(&ChunkPos::new(pos.0.x - 1, pos.0.y, pos.0.z)),
@@ -484,6 +459,7 @@ impl WorldManager {
     }
 
     /// Meshes `pos` from the current `World` state on CPU without GPU uploads and retains its light map.
+    #[cfg(test)]
     pub fn mesh_chunk_headless(&mut self, pos: ChunkPos) -> Option<ChunkMesh> {
         let mesh = {
             let world = self.world.lock().unwrap();
@@ -496,11 +472,13 @@ impl WorldManager {
     }
 
     /// Returns whether a compact 4 KB light map is currently cached for `pos`.
+    #[cfg(test)]
     pub fn has_cached_light(&self, pos: ChunkPos) -> bool {
         self.chunk_light_maps.contains_key(&pos)
     }
 
     /// Returns the number of chunks with retained light maps.
+    #[cfg(test)]
     pub fn cached_light_chunk_count(&self) -> usize {
         self.chunk_light_maps.len()
     }
@@ -511,6 +489,7 @@ impl WorldManager {
     }
 
     /// Recomputes and caches light maps on CPU for all chunks affected by a block edit at `pos`.
+    #[cfg(test)]
     pub fn refresh_chunk_lights_for_edit(
         &mut self,
         pos: IVec3,

@@ -11,9 +11,8 @@ use blockgame_core::{
 };
 
 use crate::{
-    atlas::TextureAtlas,
     camera::CameraUniform,
-    item_model::{default_item_model_cache, ItemModelCache},
+    item_model::{with_item_model_cache_for_items, ItemModelCache},
     mesh::ChunkMesh,
 };
 
@@ -118,7 +117,7 @@ impl CharacterMesh {
     /// Appends a tapered 4-sided frustum spanning `y0..=y1` with bottom half-extents `(bx, bz)`
     /// and top half-extents `(tx, tz)` centered around `(cx, cz)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_tapered_prism(
+    fn add_tapered_prism(
         &mut self,
         xform: Mat4,
         cx: f32,
@@ -352,6 +351,108 @@ fn tint_hurt(c: RgbColor, hurt: bool) -> [f32; 3] {
         c
     };
     rgb.to_f32_array()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StylizedArmColors {
+    pub(crate) upper_arm: [f32; 3],
+    pub(crate) forearm: [f32; 3],
+    pub(crate) cuff: Option<[f32; 3]>,
+    pub(crate) hand: [f32; 3],
+}
+
+pub(crate) fn stylized_arm_colors(app: &CharacterAppearance, hurt: bool) -> StylizedArmColors {
+    let skin = tint_hurt(app.skin_tone, hurt);
+    let shirt_p = tint_hurt(app.shirt_primary, hurt);
+    let shirt_p_dark = tint_hurt(app.shirt_primary.scale(0.84), hurt);
+    let shirt_a = tint_hurt(app.shirt_accent, hurt);
+
+    let (upper_arm, forearm, has_cuff) = match app.shirt_style {
+        ShirtStyle::TShirt => (shirt_p, skin, false),
+        ShirtStyle::LongSleeve | ShirtStyle::Hoodie | ShirtStyle::Jacket => {
+            (shirt_p, shirt_p, true)
+        }
+        ShirtStyle::Tunic => (shirt_p, shirt_p_dark, true),
+        ShirtStyle::Vest => (skin, skin, false),
+    };
+
+    StylizedArmColors {
+        upper_arm,
+        forearm,
+        cuff: has_cuff.then_some(shirt_a),
+        hand: skin,
+    }
+}
+
+pub(crate) fn append_stylized_arm_geometry(
+    mesh: &mut CharacterMesh,
+    shoulder_xform: Mat4,
+    forearm_xform: Mat4,
+    arm_half: f32,
+    colors: StylizedArmColors,
+    light: [f32; 2],
+) {
+    // Upper arm (sleeve on shirt styles other than Vest)
+    mesh.add_tapered_prism(
+        shoulder_xform,
+        0.0,
+        0.0,
+        -0.28,
+        0.02,
+        arm_half * 0.90,
+        arm_half * 0.90,
+        arm_half,
+        arm_half,
+        colors.upper_arm,
+        light,
+    );
+
+    // Forearm
+    mesh.add_tapered_prism(
+        forearm_xform,
+        0.0,
+        0.0,
+        -0.22,
+        0.02,
+        arm_half * 0.78,
+        arm_half * 0.78,
+        arm_half * 0.88,
+        arm_half * 0.88,
+        colors.forearm,
+        light,
+    );
+
+    // Sleeve cuff accent
+    if let Some(cuff_color) = colors.cuff {
+        mesh.add_tapered_prism(
+            forearm_xform,
+            0.0,
+            0.0,
+            -0.225,
+            -0.185,
+            arm_half * 0.84,
+            arm_half * 0.84,
+            arm_half * 0.86,
+            arm_half * 0.86,
+            cuff_color,
+            light,
+        );
+    }
+
+    // Stylized low-poly hand
+    mesh.add_tapered_prism(
+        forearm_xform,
+        0.0,
+        0.008,
+        -0.31,
+        -0.215,
+        arm_half * 0.68,
+        arm_half * 0.64,
+        arm_half * 0.76,
+        arm_half * 0.74,
+        colors.hand,
+        light,
+    );
 }
 
 /// Builds the complete stylized articulated low-poly mesh for all visible players using default daylight `[1.0, 0.0]`.
@@ -786,12 +887,7 @@ fn append_single_player(
     // =========================================================================
     // 3. TWO-SEGMENT ARTICULATED ARMS (Upper Arm -> Elbow -> Forearm + Hand)
     // =========================================================================
-    let (upper_arm_color, forearm_color, has_cuff) = match app.shirt_style {
-        ShirtStyle::TShirt => (shirt_p, skin, false),
-        ShirtStyle::LongSleeve | ShirtStyle::Hoodie | ShirtStyle::Jacket => (shirt_p, shirt_p, true),
-        ShirtStyle::Tunic => (shirt_p, shirt_p_dark, true),
-        ShirtStyle::Vest => (skin, skin, false),
-    };
+    let arm_colors = stylized_arm_colors(&app, hurt);
 
     for is_right in [false, true] {
         let side = if is_right { -1.0 } else { 1.0 };
@@ -811,69 +907,16 @@ fn append_single_player(
             * Mat4::from_rotation_x(-arm_angle)
             * Mat4::from_rotation_z(side * 0.07);
 
-        // Upper arm
-        mesh.add_tapered_prism(
-            shoulder_xform,
-            0.0,
-            0.0,
-            -0.28,
-            0.02,
-            dims.arm_half * 0.90,
-            dims.arm_half * 0.90,
-            dims.arm_half,
-            dims.arm_half,
-            upper_arm_color,
-            light,
-        );
-
         let forearm_xform = shoulder_xform
             * Mat4::from_translation(Vec3::new(0.0, -0.28, 0.0))
             * Mat4::from_rotation_x(-elbow_bend);
 
-        // Forearm
-        mesh.add_tapered_prism(
+        append_stylized_arm_geometry(
+            mesh,
+            shoulder_xform,
             forearm_xform,
-            0.0,
-            0.0,
-            -0.22,
-            0.02,
-            dims.arm_half * 0.78,
-            dims.arm_half * 0.78,
-            dims.arm_half * 0.88,
-            dims.arm_half * 0.88,
-            forearm_color,
-            light,
-        );
-
-        // Sleeve cuff accent
-        if has_cuff {
-            mesh.add_tapered_prism(
-                forearm_xform,
-                0.0,
-                0.0,
-                -0.225,
-                -0.185,
-                dims.arm_half * 0.84,
-                dims.arm_half * 0.84,
-                dims.arm_half * 0.86,
-                dims.arm_half * 0.86,
-                shirt_a,
-                light,
-            );
-        }
-
-        // Stylized hand
-        mesh.add_tapered_prism(
-            forearm_xform,
-            0.0,
-            0.008,
-            -0.31,
-            -0.215,
-            dims.arm_half * 0.68,
-            dims.arm_half * 0.64,
-            dims.arm_half * 0.76,
-            dims.arm_half * 0.74,
-            skin,
+            dims.arm_half,
+            arm_colors,
             light,
         );
     }
@@ -1550,21 +1593,14 @@ pub fn build_player_held_items_mesh(
     if players.is_empty() {
         return ChunkMesh::new();
     }
-    let default_cache = default_item_model_cache();
-    let needs_custom_cache = players.iter().any(|p| {
-        p.health > 0.0
-            && p.held_item != ItemId::EMPTY
-            && default_cache.get(p.held_item).is_none()
-            && item_registry.get(p.held_item).is_some()
-    });
-    if needs_custom_cache {
-        let atlas = TextureAtlas::generate_default();
-        let block_reg = blockgame_core::block::BlockRegistry::new();
-        let custom_cache = ItemModelCache::build(&atlas, &block_reg, item_registry);
-        build_player_held_items_mesh_from_cache(players, &custom_cache, time_secs)
-    } else {
-        build_player_held_items_mesh_from_cache(players, default_cache, time_secs)
-    }
+    with_item_model_cache_for_items(
+        players
+            .iter()
+            .filter(|p| p.health > 0.0)
+            .map(|p| p.held_item),
+        item_registry,
+        |cache| build_player_held_items_mesh_from_cache(players, cache, time_secs),
+    )
 }
 
 #[cfg(test)]

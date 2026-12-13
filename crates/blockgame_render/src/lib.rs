@@ -36,7 +36,8 @@ pub use mesh::{
     build_wind_turbine_rotors_mesh, ChunkMesh, ChunkMesher, VoxelVertex,
 };
 pub use pipeline::{
-    create_depth_texture, DynamicMeshBuffers, GpuMeshBuffers, VoxelPipeline, DEPTH_FORMAT,
+    create_depth_texture, DynamicMeshBuffers, GpuMeshBuffers, MultiPassDynamicMesh, VoxelPipeline,
+    DEPTH_FORMAT,
 };
 pub use ui::{
     CharacterCreatorLayout, CharacterCreatorTab, CharacterCreatorUiState, FishingHudPhase,

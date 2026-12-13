@@ -1155,7 +1155,7 @@ impl UiBuilder {
         mesh.add_quad(bx, by, bar_w * p, bar_h, white_uv, [1.0, 0.82, 0.25, 0.96]);
     }
 
-    /// Builds the standard Roots & Ridges gameplay HUD: center crosshair, held item,
+    /// Builds the standard Roots & Ridges gameplay HUD: center crosshair,
     /// dynamic auto-tucking hotbar, segmented Vitality/Stamina gauges, damage flash, and death screen.
     pub fn build_hud_with_armor_and_tuck(
         mesh: &mut UiMesh,
