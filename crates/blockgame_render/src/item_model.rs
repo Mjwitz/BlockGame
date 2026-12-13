@@ -1326,6 +1326,17 @@ impl ItemModelCache {
     }
 }
 
+static DEFAULT_ITEM_MODEL_CACHE: std::sync::OnceLock<ItemModelCache> = std::sync::OnceLock::new();
+
+pub(crate) fn default_item_model_cache() -> &'static ItemModelCache {
+    DEFAULT_ITEM_MODEL_CACHE.get_or_init(|| {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        ItemModelCache::build(&atlas, &block_reg, &item_reg)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

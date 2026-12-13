@@ -1918,9 +1918,6 @@ fn ao_factor(ao_level: u8) -> f32 {
     }
 }
 
-static DEFAULT_ITEM_MODEL_CACHE: std::sync::OnceLock<crate::item_model::ItemModelCache> =
-    std::sync::OnceLock::new();
-
 /// Builds a dynamic 3D mesh for dropped items from a shared `ItemModelCache` across
 /// opaque, cutout, and translucent (`water_*`) streams, sampling world light per drop.
 pub fn build_item_drops_mesh_from_cache_lit<F>(
@@ -1971,12 +1968,7 @@ pub fn build_item_drops_mesh(
     if item_drops.is_empty() {
         return ChunkMesh::new();
     }
-    let default_cache = DEFAULT_ITEM_MODEL_CACHE.get_or_init(|| {
-        let atlas = TextureAtlas::generate_default();
-        let block_reg = BlockRegistry::new();
-        let default_items = blockgame_core::item::ItemRegistry::new();
-        crate::item_model::ItemModelCache::build(&atlas, &block_reg, &default_items)
-    });
+    let default_cache = crate::item_model::default_item_model_cache();
     let needs_custom_cache = item_drops.iter().any(|d| {
         !d.item.is_empty()
             && default_cache.get(d.item.item_id).is_none()

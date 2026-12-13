@@ -11,8 +11,10 @@ use blockgame_core::{
 };
 
 use crate::{
+    atlas::TextureAtlas,
     camera::CameraUniform,
-    mesh::{ChunkMesh, VoxelVertex},
+    item_model::{default_item_model_cache, ItemModelCache},
+    mesh::ChunkMesh,
 };
 
 /// Vertex format for the dedicated stylized character pipeline.
@@ -1497,84 +1499,72 @@ fn append_shoe(
     }
 }
 
-/// Builds the textured 3D held items for all players, anchored to each player's articulated right hand.
-pub fn build_player_held_items_mesh(
+/// Builds unified 3D third-person held items for all living characters from `ItemModelCache`,
+/// sampling world `(sunlight, blocklight)` near each character's torso/hand while keeping
+/// emissive items self-illuminated at `[1.0, 1.0]`.
+pub fn build_player_held_items_mesh_from_cache_lit<F>(
     players: &[PlayerModelState],
-    item_registry: &ItemRegistry,
+    cache: &ItemModelCache,
     time_secs: f32,
-) -> ChunkMesh {
+    mut sample_light: F,
+) -> ChunkMesh
+where
+    F: FnMut(Vec3) -> [f32; 2],
+{
     let mut mesh = ChunkMesh::new();
 
     for player in players {
         if player.health <= 0.0 || player.held_item == ItemId::EMPTY {
             continue;
         }
-        let Some(def) = item_registry.get(player.held_item) else {
+        let Some(model) = cache.get(player.held_item) else {
             continue;
         };
 
         let hand_xform = compute_right_hand_transform(player, time_secs);
-        let item_light = if player.held_item == ItemId::TORCH {
-            [1.0, 1.0]
-        } else if player.hurt_timer > 0.0 {
-            [1.0, 0.5]
-        } else {
-            [1.0, 0.0]
-        };
-
-        let tile = def.icon_tile as u16;
-        let col = (tile % 16) as f32;
-        let row = (tile / 16) as f32;
-        let step = 1.0 / 16.0;
-        let eps = 0.001;
-        let u0 = col * step + eps;
-        let v0 = row * step + eps;
-        let u1 = (col + 1.0) * step - eps;
-        let v1 = (row + 1.0) * step - eps;
-
-        let min = Vec3::new(-0.10, -0.10, -0.02);
-        let max = Vec3::new(0.10, 0.10, 0.22);
-
-        let corners = [
-            Vec3::new(min.x, min.y, min.z),
-            Vec3::new(max.x, min.y, min.z),
-            Vec3::new(max.x, max.y, min.z),
-            Vec3::new(min.x, max.y, min.z),
-            Vec3::new(min.x, min.y, max.z),
-            Vec3::new(max.x, min.y, max.z),
-            Vec3::new(max.x, max.y, max.z),
-            Vec3::new(min.x, max.y, max.z),
-        ];
-
-        let faces = [
-            ([4, 5, 6, 7], Vec3::Z),
-            ([1, 0, 3, 2], -Vec3::Z),
-            ([5, 1, 2, 6], Vec3::X),
-            ([0, 4, 7, 3], -Vec3::X),
-            ([7, 6, 2, 3], Vec3::Y),
-            ([0, 1, 5, 4], -Vec3::Y),
-        ];
-        let uvs = [[u0, v1], [u1, v1], [u1, v0], [u0, v0]];
-
-        for (idx, local_n) in faces {
-            let n = hand_xform.transform_vector3(local_n).normalize_or_zero();
-            let base = mesh.vertices.len() as u32;
-            for (k, &ci) in idx.iter().enumerate() {
-                let wp = hand_xform.transform_point3(corners[ci]);
-                mesh.vertices.push(VoxelVertex {
-                    position: [wp.x, wp.y, wp.z],
-                    uv: uvs[k],
-                    normal: [n.x, n.y, n.z],
-                    ao: 1.0,
-                    light: item_light,
-                });
-            }
-            mesh.indices
-                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
+        let world_xform = hand_xform * model.display_preset.transforms().third_person;
+        let sampled = sample_light(player.position + Vec3::new(0.0, 1.2, 0.0));
+        let light = [sampled[0].clamp(0.0, 1.0), sampled[1].clamp(0.0, 1.0)];
+        model.append_transformed_to_chunk_mesh(&mut mesh, world_xform, light);
     }
 
     mesh
+}
+
+/// Builds unified 3D third-person held items for all living characters from `ItemModelCache`
+/// using default daylight `[1.0, 0.0]` (emissive items self-illuminate to `[1.0, 1.0]`).
+pub fn build_player_held_items_mesh_from_cache(
+    players: &[PlayerModelState],
+    cache: &ItemModelCache,
+    time_secs: f32,
+) -> ChunkMesh {
+    build_player_held_items_mesh_from_cache_lit(players, cache, time_secs, |_| [1.0, 0.0])
+}
+
+/// Builds the textured 3D held items for all players, anchored to each player's articulated right hand.
+pub fn build_player_held_items_mesh(
+    players: &[PlayerModelState],
+    item_registry: &ItemRegistry,
+    time_secs: f32,
+) -> ChunkMesh {
+    if players.is_empty() {
+        return ChunkMesh::new();
+    }
+    let default_cache = default_item_model_cache();
+    let needs_custom_cache = players.iter().any(|p| {
+        p.health > 0.0
+            && p.held_item != ItemId::EMPTY
+            && default_cache.get(p.held_item).is_none()
+            && item_registry.get(p.held_item).is_some()
+    });
+    if needs_custom_cache {
+        let atlas = TextureAtlas::generate_default();
+        let block_reg = blockgame_core::block::BlockRegistry::new();
+        let custom_cache = ItemModelCache::build(&atlas, &block_reg, item_registry);
+        build_player_held_items_mesh_from_cache(players, &custom_cache, time_secs)
+    } else {
+        build_player_held_items_mesh_from_cache(players, default_cache, time_secs)
+    }
 }
 
 #[cfg(test)]
@@ -1600,9 +1590,286 @@ mod tests {
         let reg = ItemRegistry::new();
         let mut p = PlayerModelState::new(1, "Tester", Vec3::new(0.0, 10.0, 0.0), CharacterAppearance::default());
         p.held_item = ItemId::DIAMOND_SWORD;
-        let mesh = build_player_held_items_mesh(&[p], &reg, 0.0);
-        assert!(!mesh.vertices.is_empty());
+        let mesh = build_player_held_items_mesh(&[p.clone()], &reg, 0.0);
+        assert!(mesh.vertices.len() > 24, "Compatibility wrapper must emit 3D extruded model");
         assert!(!mesh.indices.is_empty());
+        // Tile 260 (row 16, col 4) must map to [4/16, 5/16] x [16/64, 17/64], not overflow v > 1.0
+        for v in &mesh.vertices {
+            assert!(
+                v.uv[0] >= 4.0 / 16.0 && v.uv[0] <= 5.0 / 16.0
+                    && v.uv[1] >= 16.0 / 64.0 && v.uv[1] <= 17.0 / 64.0,
+                "Diamond Sword UV {:?} outside 16x64 tile 260 bounds",
+                v.uv
+            );
+        }
+
+        // Translucent Ice routes to water stream even via build_player_held_items_mesh
+        let mut p_ice = p;
+        p_ice.held_item = ItemId::ICE;
+        let ice_mesh = build_player_held_items_mesh(&[p_ice], &reg, 0.0);
+        assert!(ice_mesh.vertices.is_empty());
+        assert_eq!(ice_mesh.water_vertices.len(), 24);
+    }
+
+    #[test]
+    fn test_build_player_held_items_mesh_from_cache_streams_presets_and_uv_bounds() {
+        let atlas = crate::TextureAtlas::generate_default();
+        let block_reg = blockgame_core::block::BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = crate::ItemModelCache::build(&atlas, &block_reg, &item_reg);
+        let app = CharacterAppearance::default();
+
+        let make_player = |id: u32, pos: Vec3, item: ItemId| {
+            let mut p = PlayerModelState::new(id, format!("P{}", id), pos, app);
+            p.held_item = item;
+            p
+        };
+
+        // Cover all 6 DisplayPresets + opaque/cutout/translucent streams + dead & empty filtering
+        let p_block = make_player(1, Vec3::new(0.0, 10.0, 0.0), ItemId::WOOD_LOG);
+        let p_cutout = make_player(2, Vec3::new(10.0, 10.0, 0.0), ItemId::GLASS);
+        let p_translucent = make_player(3, Vec3::new(20.0, 10.0, 0.0), ItemId::ICE);
+        let p_handheld = make_player(4, Vec3::new(30.0, 10.0, 0.0), ItemId::DIAMOND_SWORD);
+        let p_rod = make_player(5, Vec3::new(40.0, 10.0, 0.0), ItemId::IRON_FISHING_ROD);
+        let p_bow = make_player(6, Vec3::new(50.0, 10.0, 0.0), ItemId::BOW);
+        let p_torch = make_player(7, Vec3::new(60.0, 10.0, 0.0), ItemId::TORCH);
+        // Miner's Lantern uses tile 568 (row 35 > 16!) which previously overflowed v > 1.0 under the 16x64 UV bug
+        let p_lantern = make_player(8, Vec3::new(70.0, 10.0, 0.0), ItemId::MINERS_LANTERN);
+        let p_empty = make_player(9, Vec3::new(80.0, 10.0, 0.0), ItemId::EMPTY);
+        let mut p_dead = make_player(10, Vec3::new(90.0, 10.0, 0.0), ItemId::IRON_PICKAXE);
+        p_dead.health = 0.0;
+
+        let players = vec![
+            p_block.clone(),
+            p_cutout,
+            p_translucent,
+            p_handheld.clone(),
+            p_rod.clone(),
+            p_bow.clone(),
+            p_torch.clone(),
+            p_lantern.clone(),
+            p_empty,
+            p_dead,
+        ];
+
+        let mesh = crate::build_player_held_items_mesh_from_cache(&players, &cache, 0.0);
+
+        // Multi-stream separation: Glass in cutout (24 verts, 36 indices), Ice in water/translucent (24 verts, 36 indices)
+        assert_eq!(mesh.cutout_vertices.len(), 24);
+        assert_eq!(mesh.cutout_indices.len(), 36);
+        assert_eq!(mesh.water_vertices.len(), 24);
+        assert_eq!(mesh.water_indices.len(), 36);
+        assert!(!mesh.vertices.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+
+        // Every UV across all 3 streams must stay strictly inside [0, 1] x [0, 1] on the 16x64 atlas
+        for v in mesh
+            .vertices
+            .iter()
+            .chain(mesh.cutout_vertices.iter())
+            .chain(mesh.water_vertices.iter())
+        {
+            assert!(
+                v.uv[0] >= 0.0 && v.uv[0] <= 1.0 && v.uv[1] >= 0.0 && v.uv[1] <= 1.0,
+                "Held item UV out of 16x64 atlas [0,1] bounds: {:?}",
+                v.uv
+            );
+        }
+
+        // Every triangle across all 3 streams preserves outward CCW winding matching its transformed normal
+        for (verts, idxs, label) in [
+            (&mesh.vertices, &mesh.indices, "opaque"),
+            (&mesh.cutout_vertices, &mesh.cutout_indices, "cutout"),
+            (&mesh.water_vertices, &mesh.water_indices, "translucent"),
+        ] {
+            for tri in idxs.chunks_exact(3) {
+                let p0 = Vec3::from(verts[tri[0] as usize].position);
+                let p1 = Vec3::from(verts[tri[1] as usize].position);
+                let p2 = Vec3::from(verts[tri[2] as usize].position);
+                let vn = Vec3::from(verts[tri[0] as usize].normal);
+                assert!(
+                    (p1 - p0).cross(p2 - p0).dot(vn) > 0.0,
+                    "Held item {} triangle has inward winding",
+                    label
+                );
+            }
+        }
+
+        // All 6 display presets emit non-empty geometry anchored near each player's right hand
+        for (player_ref, x_center, label) in [
+            (&p_block, 0.0_f32, "Block"),
+            (&p_handheld, 30.0_f32, "Handheld"),
+            (&p_rod, 40.0_f32, "FishingRod"),
+            (&p_bow, 50.0_f32, "Bow"),
+            (&p_torch, 60.0_f32, "Torch"),
+            (&p_lantern, 70.0_f32, "Generated"),
+        ] {
+            let verts: Vec<_> = mesh
+                .vertices
+                .iter()
+                .filter(|v| (v.position[0] - x_center).abs() < 2.0)
+                .collect();
+            assert!(
+                !verts.is_empty(),
+                "Preset {} must emit vertices for held item",
+                label
+            );
+            let hand_pos =
+                compute_right_hand_transform(player_ref, 0.0).transform_point3(Vec3::ZERO);
+            let avg_pos = verts
+                .iter()
+                .fold(Vec3::ZERO, |acc, v| acc + Vec3::from(v.position))
+                / verts.len() as f32;
+            assert!(
+                (avg_pos - hand_pos).length() < 0.45,
+                "Preset {} should anchor near right hand ({:?}), got {:?}",
+                label,
+                hand_pos,
+                avg_pos
+            );
+        }
+
+        // Miner's Lantern (x ~ 70) must be extruded (>24 verts) and map to tile 568 (col 8, row 35 on 16x64 atlas)
+        let lantern_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| (v.position[0] - 70.0).abs() < 2.0)
+            .collect();
+        assert!(lantern_verts.len() > 24, "Miner's Lantern must be extruded 3D sprite");
+        let u_lo = (568u32 % 16) as f32 / 16.0;
+        let u_hi = u_lo + 1.0 / 16.0;
+        let v_lo = (568u32 / 16) as f32 / 64.0;
+        let v_hi = v_lo + 1.0 / 64.0;
+        for v in lantern_verts {
+            assert!(
+                v.uv[0] >= u_lo && v.uv[0] <= u_hi && v.uv[1] >= v_lo && v.uv[1] <= v_hi,
+                "Miner's Lantern UV {:?} outside tile 568 bounds [{}, {}] x [{}, {}]",
+                v.uv,
+                u_lo,
+                u_hi,
+                v_lo,
+                v_hi
+            );
+        }
+
+        // Diamond Sword (x ~ 30) must be extruded (>24 verts)
+        let sword_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| (v.position[0] - 30.0).abs() < 2.0)
+            .collect();
+        assert!(sword_verts.len() > 24, "Diamond Sword must be extruded 3D sprite");
+
+        // Swing animation moves the anchored item with the articulated right hand
+        let mut swinging = p_handheld.clone();
+        swinging.swing_anim = 0.5;
+        let mesh_idle = crate::build_player_held_items_mesh_from_cache(&[p_handheld], &cache, 0.0);
+        let mesh_swing = crate::build_player_held_items_mesh_from_cache(&[swinging], &cache, 0.0);
+        assert_ne!(mesh_idle.vertices[0].position, mesh_swing.vertices[0].position);
+
+        // Empty-handed and dead players produce zero vertices
+        assert!(mesh
+            .vertices
+            .iter()
+            .all(|v| v.position[0] < 75.0));
+    }
+
+    #[test]
+    fn test_build_player_held_items_mesh_from_cache_lit_world_lighting_and_emissive() {
+        let atlas = crate::TextureAtlas::generate_default();
+        let block_reg = blockgame_core::block::BlockRegistry::new();
+        let item_reg = ItemRegistry::new();
+        let cache = crate::ItemModelCache::build(&atlas, &block_reg, &item_reg);
+        let app = CharacterAppearance::default();
+
+        let make_player = |id: u32, x: f32, item: ItemId| {
+            let mut p = PlayerModelState::new(id, format!("L{}", id), Vec3::new(x, 10.0, 0.0), app);
+            p.held_item = item;
+            p
+        };
+
+        let p_cave_sword = make_player(1, 0.0, ItemId::IRON_SWORD);
+        let p_torchlit_bread = make_player(2, 100.0, ItemId::BREAD);
+        let p_sky_ice = make_player(3, 200.0, ItemId::ICE);
+        let p_cave_glass = make_player(4, 300.0, ItemId::GLASS);
+        let p_empty = make_player(5, 400.0, ItemId::EMPTY);
+        let mut p_dead = make_player(6, 500.0, ItemId::TORCH);
+        p_dead.health = 0.0;
+
+        let mut sampled_positions = Vec::new();
+        let mesh = crate::build_player_held_items_mesh_from_cache_lit(
+            &[p_cave_sword, p_torchlit_bread, p_sky_ice, p_cave_glass, p_empty, p_dead],
+            &cache,
+            0.0,
+            |pos| {
+                sampled_positions.push(pos);
+                if pos.x < 50.0 {
+                    [0.0, 0.0]
+                } else if pos.x < 150.0 {
+                    [0.0, 0.85]
+                } else if pos.x < 250.0 {
+                    [1.0, 0.0]
+                } else {
+                    [0.0, 0.0]
+                }
+            },
+        );
+
+        // Only the 4 living, armed players should trigger light sampling at torso height (y + 1.2)
+        assert_eq!(sampled_positions.len(), 4);
+        assert!((sampled_positions[0] - Vec3::new(0.0, 11.2, 0.0)).length() < 1e-4);
+        assert!((sampled_positions[1] - Vec3::new(100.0, 11.2, 0.0)).length() < 1e-4);
+        assert!((sampled_positions[2] - Vec3::new(200.0, 11.2, 0.0)).length() < 1e-4);
+        assert!((sampled_positions[3] - Vec3::new(300.0, 11.2, 0.0)).length() < 1e-4);
+
+        let cave_sword_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] < 50.0)
+            .collect();
+        let torchlit_bread_verts: Vec<_> = mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 50.0 && v.position[0] < 150.0)
+            .collect();
+        assert!(!cave_sword_verts.is_empty());
+        assert!(!torchlit_bread_verts.is_empty());
+        assert!(!mesh.water_vertices.is_empty());
+        assert!(!mesh.cutout_vertices.is_empty());
+
+        assert!(cave_sword_verts.iter().all(|v| v.light == [0.0, 0.0]));
+        assert!(torchlit_bread_verts.iter().all(|v| v.light == [0.0, 0.85]));
+        assert!(mesh.water_vertices.iter().all(|v| v.light == [1.0, 0.0]));
+        assert!(mesh.cutout_vertices.iter().all(|v| v.light == [0.0, 0.0]));
+
+        // All 7 emissive items stay self-illuminated [1.0, 1.0] even inside a pitch-dark cave [0.0, 0.0]
+        for emissive_id in [
+            ItemId::TORCH,
+            ItemId::GLOW_CRYSTAL,
+            ItemId::SEA_LANTERN,
+            ItemId::LAVA_BUCKET,
+            ItemId::MINERS_LANTERN,
+            ItemId::JACK_O_LANTERN,
+            ItemId::ELECTRIC_LAMP,
+        ] {
+            let p = make_player(99, 0.0, emissive_id);
+            let emissive_mesh = crate::build_player_held_items_mesh_from_cache_lit(
+                &[p],
+                &cache,
+                0.0,
+                |_| [0.0, 0.0],
+            );
+            assert!(
+                !emissive_mesh.vertices.is_empty(),
+                "Emissive item {:?} should emit vertices",
+                emissive_id
+            );
+            assert!(
+                emissive_mesh.vertices.iter().all(|v| v.light == [1.0, 1.0]),
+                "Emissive item {:?} must self-illuminate [1.0, 1.0] in dark cave",
+                emissive_id
+            );
+        }
     }
 
     #[test]

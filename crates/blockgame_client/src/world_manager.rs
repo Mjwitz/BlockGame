@@ -4656,5 +4656,197 @@ mod tests {
             .iter()
             .all(|v| v.light[0] == 0.0 && v.light[1] >= 12.0 / 15.0 - 1e-4));
     }
+
+    #[test]
+    fn test_world_lighting_integration_for_third_person_held_items_and_item_drops() {
+        use blockgame_core::village::{
+            ShopkeeperEntity, ShopkeeperProfession, VillageGuardEntity, VillageTheme,
+        };
+        use blockgame_core::{CharacterAppearance, PlayerModelState};
+
+        let registry = Arc::new(BlockRegistry::new());
+        let item_reg = blockgame_core::item::ItemRegistry::new();
+        let atlas = blockgame_render::TextureAtlas::generate_default();
+        let cache = blockgame_render::ItemModelCache::build(&atlas, &registry, &item_reg);
+        let mut wm = WorldManager::new(1337, 2, registry.clone());
+
+        {
+            let mut world = wm.world().lock().unwrap();
+            // 1. Open sky platform in chunk (0, 3, 0) (y = 48..64)
+            let mut sky_chunk = Chunk::new(ChunkPos::new(0, 3, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    sky_chunk.set(x, 0, z, BlockId::GRASS); // world y = 48
+                }
+            }
+            world.insert_chunk(sky_chunk);
+
+            // 2. Dark enclosed cave at chunk (10, 1, 0) (x = 160..176) beneath roof in (10, 2, 0)
+            let mut dark_roof = Chunk::new(ChunkPos::new(10, 2, 0));
+            let mut dark_cave = Chunk::new(ChunkPos::new(10, 1, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    dark_roof.set(x, 4, z, BlockId::STONE);
+                    dark_cave.set(x, 2, z, BlockId::STONE); // floor at y = 18, air starts at y = 19
+                }
+            }
+            world.insert_chunk(dark_roof);
+            world.insert_chunk(dark_cave);
+
+            // 3. Lava-lit cave at chunk (20, 1, 0) (x = 320..336) beneath roof in (20, 2, 0)
+            let mut lava_roof = Chunk::new(ChunkPos::new(20, 2, 0));
+            let mut lava_cave = Chunk::new(ChunkPos::new(20, 1, 0));
+            for z in 0..CHUNK_SIZE_Z {
+                for x in 0..CHUNK_SIZE_X {
+                    lava_roof.set(x, 4, z, BlockId::STONE);
+                    lava_cave.set(x, 2, z, BlockId::STONE);
+                }
+            }
+            lava_cave.set(6, 3, 8, BlockId::LAVA); // world (326, 19, 8)
+            world.insert_chunk(lava_roof);
+            world.insert_chunk(lava_cave);
+        }
+
+        for cpos in [
+            ChunkPos::new(0, 3, 0),
+            ChunkPos::new(10, 2, 0),
+            ChunkPos::new(10, 1, 0),
+            ChunkPos::new(20, 2, 0),
+            ChunkPos::new(20, 1, 0),
+        ] {
+            wm.mesh_chunk_headless(cpos);
+        }
+
+        // Third-person entities:
+        // - Shopkeeper under open sky (Toolsmith -> Iron Pickaxe)
+        // - Village Guard in dark cave (Iron Sword)
+        // - Remote/F5 player in dark cave holding emissive Miner's Lantern
+        // - Remote player near Lava holding translucent Ice
+        let sky_pos = Vec3::new(8.5, 49.0, 8.5);
+        let dark_guard_pos = Vec3::new(168.5, 19.0, 8.5);
+        wm.villages.shopkeepers.push(ShopkeeperEntity::new(
+            1,
+            100,
+            VillageTheme::Plains,
+            ShopkeeperProfession::Toolsmith,
+            sky_pos,
+            sky_pos,
+            0,
+        ));
+        wm.villages.guards.push(VillageGuardEntity::new(
+            2,
+            100,
+            VillageTheme::Plains,
+            dark_guard_pos,
+        ));
+
+        let mut lantern_player = PlayerModelState::new(
+            10,
+            "LanternBearer",
+            Vec3::new(163.5, 19.0, 8.5),
+            CharacterAppearance::default(),
+        );
+        lantern_player.held_item = ItemId::MINERS_LANTERN;
+
+        let mut ice_player = PlayerModelState::new(
+            11,
+            "IceCarrier",
+            Vec3::new(327.5, 19.0, 8.5),
+            CharacterAppearance::default(),
+        );
+        ice_player.held_item = ItemId::ICE;
+
+        let mut models = vec![lantern_player, ice_player];
+        models.extend(wm.collect_village_npc_render_models());
+
+        let held_mesh = blockgame_render::build_player_held_items_mesh_from_cache_lit(
+            &models,
+            &cache,
+            0.0,
+            |pos| wm.sample_light_at(pos),
+        );
+
+        let sky_held: Vec<_> = held_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] < 50.0)
+            .collect();
+        let cave_guard_held: Vec<_> = held_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 166.5 && v.position[0] < 175.0)
+            .collect();
+        let cave_lantern_held: Vec<_> = held_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 160.0 && v.position[0] < 166.0)
+            .collect();
+        let lava_ice_held = &held_mesh.water_vertices;
+
+        assert!(!sky_held.is_empty());
+        assert!(!cave_guard_held.is_empty());
+        assert!(!cave_lantern_held.is_empty());
+        assert_eq!(lava_ice_held.len(), 24);
+
+        assert!(sky_held.iter().all(|v| v.light == [1.0, 0.0]));
+        assert!(cave_guard_held.iter().all(|v| v.light == [0.0, 0.0]));
+        assert!(cave_lantern_held.iter().all(|v| v.light == [1.0, 1.0]));
+        assert!(lava_ice_held
+            .iter()
+            .all(|v| v.light[0] == 0.0 && v.light[1] >= 12.0 / 15.0 - 1e-4));
+
+        // World item drops in sky, dark cave (non-emissive & emissive), and lava cave (translucent Ice)
+        let sky_drop = blockgame_core::entity::ItemDrop::new(
+            Vec3::new(8.5, 49.0, 8.5),
+            blockgame_core::item::ItemSlot::new(ItemId::WOOD_LOG, 1),
+        );
+        let dark_drop = blockgame_core::entity::ItemDrop::new(
+            Vec3::new(168.5, 19.0, 8.5),
+            blockgame_core::item::ItemSlot::new(ItemId::DIAMOND_PICKAXE, 1),
+        );
+        let dark_emissive_drop = blockgame_core::entity::ItemDrop::new(
+            Vec3::new(163.5, 19.0, 8.5),
+            blockgame_core::item::ItemSlot::new(ItemId::TORCH, 1),
+        );
+        let lava_ice_drop = blockgame_core::entity::ItemDrop::new(
+            Vec3::new(327.5, 19.0, 8.5),
+            blockgame_core::item::ItemSlot::new(ItemId::ICE, 1),
+        );
+
+        let drops_mesh = blockgame_render::build_item_drops_mesh_from_cache_lit(
+            &[sky_drop, dark_drop, dark_emissive_drop, lava_ice_drop],
+            &cache,
+            |pos| wm.sample_light_at(pos),
+        );
+
+        let sky_drop_verts: Vec<_> = drops_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] < 50.0)
+            .collect();
+        let dark_drop_verts: Vec<_> = drops_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 166.5 && v.position[0] < 175.0)
+            .collect();
+        let dark_torch_verts: Vec<_> = drops_mesh
+            .vertices
+            .iter()
+            .filter(|v| v.position[0] > 160.0 && v.position[0] < 166.0)
+            .collect();
+
+        assert!(!sky_drop_verts.is_empty());
+        assert!(!dark_drop_verts.is_empty());
+        assert!(!dark_torch_verts.is_empty());
+        assert_eq!(drops_mesh.water_vertices.len(), 24);
+
+        assert!(sky_drop_verts.iter().all(|v| v.light == [1.0, 0.0]));
+        assert!(dark_drop_verts.iter().all(|v| v.light == [0.0, 0.0]));
+        assert!(dark_torch_verts.iter().all(|v| v.light == [1.0, 1.0]));
+        assert!(drops_mesh
+            .water_vertices
+            .iter()
+            .all(|v| v.light[0] == 0.0 && v.light[1] >= 12.0 / 15.0 - 1e-4));
+    }
 }
 

@@ -25,6 +25,7 @@ struct SceneRenderer {
     queue: wgpu::Queue,
     pipeline: VoxelPipeline,
     character_pipeline: CharacterPipeline,
+    item_model_cache: blockgame_render::ItemModelCache,
     render_texture: wgpu::Texture,
     render_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
@@ -106,12 +107,17 @@ impl SceneRenderer {
         let pipeline = VoxelPipeline::new(&device, &queue, target_format, &atlas);
         let character_pipeline =
             CharacterPipeline::new(&device, target_format, &pipeline.camera_bind_group_layout);
+        let block_registry = BlockRegistry::new();
+        let item_registry = ItemRegistry::new();
+        let item_model_cache =
+            blockgame_render::ItemModelCache::build(&atlas, &block_registry, &item_registry);
 
         Ok(Self {
             device,
             queue,
             pipeline,
             character_pipeline,
+            item_model_cache,
             render_texture,
             render_view,
             depth_view,
@@ -131,7 +137,6 @@ impl SceneRenderer {
         animals: &[AnimalEntity],
         turbines: &[(IVec3, f32, u8)],
         players: &[PlayerModelState],
-        item_registry: &ItemRegistry,
         output_path: &Path,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let pixels = self.render_frame_rgba(
@@ -141,7 +146,6 @@ impl SceneRenderer {
             animals,
             turbines,
             players,
-            item_registry,
             1.35,
         )?;
         image::save_buffer(
@@ -164,7 +168,6 @@ impl SceneRenderer {
         animals: &[AnimalEntity],
         turbines: &[(IVec3, f32, u8)],
         players: &[PlayerModelState],
-        item_registry: &ItemRegistry,
         time_secs: f32,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let aspect = self.width as f32 / self.height as f32;
@@ -184,9 +187,14 @@ impl SceneRenderer {
         let rotor_mesh = blockgame_render::build_wind_turbine_rotors_mesh(turbines, time_secs);
         let rotor_gpu = self.pipeline.upload_mesh(&self.device, &rotor_mesh);
 
-        let held_mesh =
-            blockgame_render::build_player_held_items_mesh(players, item_registry, time_secs);
-        let held_gpu = self.pipeline.upload_mesh(&self.device, &held_mesh);
+        let held_mesh = blockgame_render::build_player_held_items_mesh_from_cache(
+            players,
+            &self.item_model_cache,
+            time_secs,
+        );
+        let held_opaque_gpu = self.pipeline.upload_mesh(&self.device, &held_mesh);
+        let held_cutout_gpu = self.pipeline.upload_cutout_mesh(&self.device, &held_mesh);
+        let held_translucent_gpu = self.pipeline.upload_water_mesh(&self.device, &held_mesh);
 
         let char_mesh = blockgame_render::build_character_rig_mesh(players, time_secs);
         let char_buffers = if !char_mesh.indices.is_empty() {
@@ -253,7 +261,7 @@ impl SceneRenderer {
                 render_pass.draw_indexed(0..m.index_count, 0, 0..1);
             }
 
-            // 2. Opaque world chunks & entities
+            // 2. Opaque world chunks & entities (including opaque held items)
             render_pass.set_pipeline(&self.pipeline.render_pipeline);
             render_pass.set_bind_group(0, &self.pipeline.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.pipeline.texture_bind_group, &[]);
@@ -264,7 +272,7 @@ impl SceneRenderer {
                 Some(camera.position),
             );
 
-            for opt_mesh in [&animals_gpu, &rotor_gpu] {
+            for opt_mesh in [&animals_gpu, &rotor_gpu, &held_opaque_gpu] {
                 if let Some(m) = opt_mesh {
                     render_pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
                     render_pass
@@ -273,7 +281,7 @@ impl SceneRenderer {
                 }
             }
 
-            // 2b. Alpha-cutout foliage, leaves, glass, and held items
+            // 2b. Alpha-cutout foliage, leaves, glass, and cutout held items
             render_pass.set_pipeline(&self.pipeline.cutout_pipeline);
             render_pass.set_bind_group(0, &self.pipeline.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.pipeline.texture_bind_group, &[]);
@@ -282,7 +290,7 @@ impl SceneRenderer {
                 Some(&frustum),
                 Some(camera.position),
             );
-            if let Some(m) = &held_gpu {
+            if let Some(m) = &held_cutout_gpu {
                 render_pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
                 render_pass.set_index_buffer(m.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 render_pass.draw_indexed(0..m.index_count, 0, 0..1);
@@ -297,7 +305,7 @@ impl SceneRenderer {
                 render_pass.draw_indexed(0..*count, 0, 0..1);
             }
 
-            // 4. Translucent water & ice pass
+            // 4. Translucent water, ice, and translucent held items pass
             render_pass.set_pipeline(&self.pipeline.water_pipeline);
             render_pass.set_bind_group(0, &self.pipeline.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.pipeline.texture_bind_group, &[]);
@@ -306,6 +314,11 @@ impl SceneRenderer {
                 Some(&frustum),
                 Some(camera.position),
             );
+            if let Some(m) = &held_translucent_gpu {
+                render_pass.set_vertex_buffer(0, m.vertex_buffer.slice(..));
+                render_pass.set_index_buffer(m.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                render_pass.draw_indexed(0..m.index_count, 0, 0..1);
+            }
         }
 
         encoder.copy_texture_to_buffer(
@@ -511,7 +524,6 @@ pub async fn render_promo_screenshots(
 
     let renderer = SceneRenderer::new(1600, 900).await?;
     let registry = Arc::new(BlockRegistry::new());
-    let item_registry = Arc::new(ItemRegistry::new());
     let presets = starter_presets();
 
     // =========================================================================
@@ -569,7 +581,6 @@ pub async fn render_promo_screenshots(
             &[],
             &[],
             &[],
-            &item_registry,
             &out_dir.join("promo_hero.png"),
         )?;
     }
@@ -679,7 +690,6 @@ pub async fn render_promo_screenshots(
             &[],
             &turbines,
             &[],
-            &item_registry,
             &out_dir.join("promo_power.png"),
         )?;
     }
@@ -788,7 +798,6 @@ pub async fn render_promo_screenshots(
             &animals,
             &[],
             &[],
-            &item_registry,
             &out_dir.join("promo_homestead.png"),
         )?;
     }
@@ -842,7 +851,6 @@ pub async fn render_promo_screenshots(
             &[],
             &[],
             &[],
-            &item_registry,
             &out_dir.join("promo_lakeside.png"),
         )?;
     }
@@ -912,7 +920,6 @@ pub async fn render_promo_screenshots(
             &[],
             &[],
             &players,
-            &item_registry,
             &out_dir.join("promo_characters.png"),
         )?;
     }
@@ -987,7 +994,6 @@ pub async fn render_trailer_clips(
     let fps = 24;
     let renderer = SceneRenderer::new(width, height).await?;
     let registry = Arc::new(BlockRegistry::new());
-    let item_registry = Arc::new(ItemRegistry::new());
     let presets = starter_presets();
 
     // =========================================================================
@@ -1036,7 +1042,7 @@ pub async fn render_trailer_clips(
             let cam = look_at_camera(eye, target);
             let mut dn = DayNightCycle::new();
             dn.set_time(2100.0 + t * 800.0);
-            renderer.render_frame_rgba(&wm, &cam, &dn, &[], &[], &[], &item_registry, f as f32 / fps as f32)
+            renderer.render_frame_rgba(&wm, &cam, &dn, &[], &[], &[], f as f32 / fps as f32)
         })?;
     }
 
@@ -1126,7 +1132,7 @@ pub async fn render_trailer_clips(
             let cam = look_at_camera(eye, center);
             let mut dn = DayNightCycle::new();
             dn.set_time(11850.0 + t * 550.0);
-            renderer.render_frame_rgba(&wm, &cam, &dn, &[], &turbines, &[], &item_registry, f as f32 / fps as f32)
+            renderer.render_frame_rgba(&wm, &cam, &dn, &[], &turbines, &[], f as f32 / fps as f32)
         })?;
     }
 
@@ -1213,7 +1219,7 @@ pub async fn render_trailer_clips(
             let cam = look_at_camera(eye, target);
             let mut dn = DayNightCycle::new();
             dn.set_time(4200.0);
-            renderer.render_frame_rgba(&wm, &cam, &dn, &animals, &[], &[], &item_registry, f as f32 / fps as f32)
+            renderer.render_frame_rgba(&wm, &cam, &dn, &animals, &[], &[], f as f32 / fps as f32)
         })?;
     }
 
@@ -1260,7 +1266,7 @@ pub async fn render_trailer_clips(
             let cam = look_at_camera(eye, target);
             let mut dn = DayNightCycle::new();
             dn.set_time(1800.0 + t * 500.0);
-            renderer.render_frame_rgba(&wm, &cam, &dn, &[], &[], &[], &item_registry, f as f32 / fps as f32)
+            renderer.render_frame_rgba(&wm, &cam, &dn, &[], &[], &[], f as f32 / fps as f32)
         })?;
     }
 
@@ -1327,7 +1333,7 @@ pub async fn render_trailer_clips(
             let cam = look_at_camera(eye, target);
             let mut dn = DayNightCycle::new();
             dn.set_time(3200.0);
-            renderer.render_frame_rgba(&wm, &cam, &dn, &[], &[], &base_players, &item_registry, f as f32 / fps as f32)
+            renderer.render_frame_rgba(&wm, &cam, &dn, &[], &[], &base_players, f as f32 / fps as f32)
         })?;
     }
 
